@@ -24,6 +24,8 @@ class Solver:
         iterations=15,
         floor=None,
         self_collision=False,
+        dat=False,
+        velocities=None,
         contact_radius=0.002,
         positions=None,
         body=None,
@@ -38,6 +40,8 @@ class Solver:
             raise ValueError("iterations must be positive")
         if body is not None and backend != "webgpu":
             raise ValueError("Moving mesh contact requires WebGPU")
+        if dat and backend != "webgpu":
+            raise ValueError("DAT requires WebGPU")
         self.body = body
         self.step_index = 0
         self.mesh = mesh
@@ -46,20 +50,29 @@ class Solver:
         self.iterations = iterations
         self.gravity = float(gravity)
         self.floor = floor
-        self.contacts = Contacts(mesh, contact_radius) if self_collision else None
+        self.contacts = (
+            Contacts(mesh, contact_radius) if self_collision or dat else None
+        )
         weights = load_weights(weights)
         x = np.array(mesh.rest if positions is None else positions, "f")
         if x.shape != mesh.rest.shape or not np.isfinite(x).all():
             raise ValueError("Invalid initial positions")
+        v = np.zeros_like(x) if velocities is None else np.array(velocities, "f")
+        if v.shape != x.shape or not np.isfinite(v).all():
+            raise ValueError("Invalid initial velocities")
+        v[mesh.pinned] = 0
         self.gpu = None
         if backend == "cpu":
             self.net = Reference(weights, mesh.graph, mesh.pinned)
             self.x = x
-            self.v = self.prev_v = np.zeros_like(x)
+            self.v = self.prev_v = v
         elif backend == "webgpu":
             gpu = self.gpu = Compute(
                 device or device_for(), weights, mesh.graph, mesh.pinned, x, mesh.mass
             )
+            if velocities is not None:
+                gpu.state[:, 4:6, :3] = v[:, None, :]
+                gpu.device.queue.write_buffer(gpu.buffers[0], 0, gpu.state)
             elements, incidence = mesh.pack()
             gpu.buffers.extend(
                 [
@@ -84,13 +97,18 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                     "finish": (gpu.groups, [0]),
                 },
             )
-            contacts = self.contacts.install(gpu, self.dt) if self.contacts else []
+            contacts = self.contacts.install(gpu, self.dt, dat) if self.contacts else []
             prepare = ["predict"]
+            network = gpu.network
+            if dat:
+                project = ["dat_refit", "dat_pairs"]
+                prepare += ["dat_predict", *project, "dat_accept_prediction"]
+                network = [*network[:-1], "dat_propose", *project, "dat_accept_update"]
             if body is not None:
                 self.pose_buffer = body.install(gpu, self.dt)
                 prepare.append("body_query")
                 contacts.append("body_gradient")
-            iterate = ["elasticity", "gradient"] + contacts + gpu.network
+            iterate = ["elasticity", "gradient"] + contacts + network
             self.commands = prepare + iterate * iterations + ["finish"]
         else:
             raise ValueError("Expected webgpu or cpu")

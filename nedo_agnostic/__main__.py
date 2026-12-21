@@ -39,6 +39,7 @@ def main(argv=None):
             "beam-stiffness-ratio",
             "cloth",
             "two-sheets",
+            "impact",
             "platform",
         ],
         default="beam-mass-ratio",
@@ -46,7 +47,7 @@ def main(argv=None):
     scene.add_argument(
         "--mesh",
         type=Path,
-        help="NPZ containing rest (N,3), elements (M,3 or 4), optional pinned (N,) and positions (N,3)",
+        help="NPZ containing rest (N,3), elements (M,3 or 4), optional pinned (N,) and positions/velocities (N,3)",
     )
     parser.add_argument(
         "--weights",
@@ -78,7 +79,12 @@ def main(argv=None):
     parser.add_argument(
         "--self-collision",
         action="store_true",
-        help="Enable discrete triangle cloth contact (automatic for two-sheets)",
+        help="Enable discrete triangle cloth contact (automatic for two-sheets and impact)",
+    )
+    parser.add_argument(
+        "--dat",
+        action="store_true",
+        help="Limit cloth motion with separating planes (WebGPU only; implies --self-collision)",
     )
     parser.add_argument(
         "--contact-radius",
@@ -108,13 +114,21 @@ def main(argv=None):
     if args.compare_cpu and args.backend != "webgpu":
         parser.error("--compare-cpu requires the webgpu backend")
     is_beam = not args.mesh and args.scene.startswith("beam-")
-    positions = None
+    if args.dat and (args.backend != "webgpu" or args.compare_cpu):
+        parser.error("--dat requires WebGPU without --compare-cpu")
+    layers = args.scene in ("two-sheets", "impact")
+    positions = velocities = None
     if args.mesh:
         with np.load(args.mesh, allow_pickle=False) as data:
             mesh = Mesh(data["rest"], data["elements"], data.get("pinned"))
             positions = data.get("positions")
+            velocities = data.get("velocities")
     elif is_beam:
         mesh = beam(args.scene == "beam-mass-ratio")
+    elif args.scene == "impact":
+        mesh = two_sheets(gap=0.004)
+        velocities = np.zeros_like(mesh.rest)
+        velocities[~mesh.pinned, 1] = -2.4
     elif args.scene == "two-sheets":
         mesh = two_sheets()
     else:
@@ -132,7 +146,7 @@ def main(argv=None):
                 body = Body(data["body_positions"], data["body_faces"])
         else:
             body = moving_platform(args.steps)
-    contact = args.self_collision or args.scene == "two-sheets"
+    contact = args.self_collision or args.dat or layers
     if contact and (
         mesh.solid or not np.isfinite(args.contact_radius) or args.contact_radius <= 0
     ):
@@ -146,6 +160,8 @@ def main(argv=None):
         "damping": 8 if is_beam else 0,
         "floor": args.floor,
         "positions": positions,
+        "velocities": velocities,
+        "dat": args.dat,
     }
     solver = Solver(mesh, body=body, device=device, backend=args.backend, **options)
     reference = Solver(mesh, backend="cpu", **options) if args.compare_cpu else None
@@ -160,6 +176,9 @@ def main(argv=None):
             reference.step(args.stride)
             delta = frames[-1].astype("d") - reference.positions()
             max_error = max(max_error, float(np.linalg.norm(delta, axis=1).max()))
+    if args.scene == "impact":
+        minimum = min(frame[~mesh.pinned, 1].min() for frame in frames)
+        print(f"Lowest saved patch height above base: {minimum * 1000:.4f} mm")
     if reference:
         print(f"Maximum vertex error vs CPU: {max_error:.6g} m")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -170,7 +189,7 @@ def main(argv=None):
         positions=frames,
         faces=surface(mesh),
         component_id=(~mesh.pinned).astype(int)
-        if args.scene == "two-sheets"
+        if layers
         else np.zeros(len(mesh.rest), int),
         body_positions=[body.pose(step) for step in steps]
         if body
@@ -183,6 +202,7 @@ def main(argv=None):
             {
                 "backend": backend,
                 "iterations": args.iterations,
+                "dat": args.dat,
                 "weights": args.weights.name,
                 "self_collision": contact,
                 "contact_radius": args.contact_radius if contact else None,

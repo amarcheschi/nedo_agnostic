@@ -151,11 +151,11 @@ def cloth(side=9):
     return Mesh(rest, faces, np.isin(ids.ravel(), [0, side - 1]))
 
 
-def two_sheets():
-    """Free patch just inside the 2 mm contact shell of a fixed sheet."""
+def two_sheets(gap=0.0018):
+    """Free patch above a fixed sheet; the default gap is inside the 2 mm shell."""
     base, patch = cloth(7), cloth(5)
     return Mesh(
-        np.vstack([base.rest, patch.rest + np.array([0.047, 0.0018, 0.053], "f")]),
+        np.vstack([base.rest, patch.rest + np.array([0.047, gap, 0.053], "f")]),
         np.vstack([base.elements, patch.elements + len(base.rest)]),
         np.arange(len(base.rest) + len(patch.rest)) < len(base.rest),
     )

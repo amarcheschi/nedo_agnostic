@@ -117,7 +117,7 @@ class Contacts:
                 np.add.at(out, ids, w * g[:, None])
         return out
 
-    def install(self, gpu, dt):
+    def install(self, gpu, dt, dat=False):
         nf, ne, n = len(self.faces), len(self.edges), len(self.near)
         ft = (nf + 31) // 32
         tiles = ft + (ne + 31) // 32
@@ -139,7 +139,18 @@ const DT: f32 = {dt};
             "contacts": ((n + ne + 63) // 64, [0, 3, 9, 10, 11]),
             "apply_contact": (gpu.groups, [0, 11]),
         }
-        gpu.add(
-            gpu.source + constants + shader("geometry") + shader("contact"), commands
-        )
+        source = gpu.source + constants + shader("geometry") + shader("pairs")
+        gpu.add(source + shader("contact"), commands)
+        if dat:
+            gpu.add(
+                source + shader("dat"),
+                {
+                    "dat_predict": (gpu.groups, [0]),
+                    "dat_propose": (gpu.groups, [0, 1]),
+                    "dat_refit": commands["refit"],
+                    "dat_pairs": commands["contacts"],
+                    "dat_accept_prediction": (gpu.groups, [0, 11]),
+                    "dat_accept_update": (gpu.groups, [0, 1, 11]),
+                },
+            )
         return list(commands)
