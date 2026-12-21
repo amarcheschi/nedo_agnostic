@@ -1,0 +1,83 @@
+import unittest
+
+import numpy as np
+
+from nedo_agnostic import Mesh, Solver, cloth
+from nedo_agnostic.contact import Contacts
+from nedo_agnostic.gpu import device_for
+from nedo_agnostic.mesh import two_sheets
+
+
+class TestContacts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.device = device_for()
+
+    def check_gradient(self, mesh, start=None, radius=0.002):
+        solver = Solver(
+            mesh, self_collision=True, device=self.device, contact_radius=radius
+        )
+        x = mesh.rest
+        if start is None:
+            start = x
+        ref = solver.contacts.gradient(x, start, solver.dt)
+        gpu = solver.gpu
+        gpu.state[:, 7, :3] = start
+        gpu.device.queue.write_buffer(gpu.buffers[0], 0, gpu.state)
+        gpu.run(["refit", "contacts", "apply_contact"])
+        actual = gpu.read()[:, 1, :3]
+        np.testing.assert_allclose(actual, ref, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(actual.sum(0), 0, atol=1e-5)
+        return actual
+
+    def test_vertex_triangle_and_friction(self):
+        m = Mesh(
+            [
+                [0, 0, 0],
+                [1, 0, 0],
+                [0, 1, 0],
+                [0.25, 0.25, 0.001],
+                [0.3, 0.25, 0.01],
+                [0.25, 0.3, 0.01],
+            ],
+            [[0, 1, 2], [3, 4, 5]],
+        )
+        start = m.rest.copy()
+        start[3, 0] -= 0.001
+        g = self.check_gradient(m, start)
+        np.testing.assert_allclose(g[3], [0.3, 0, -0.5], atol=1e-5)
+        np.testing.assert_allclose(g[:3, 2], [0.25, 0.125, 0.125], atol=1e-5)
+
+    def test_edge_edge(self):
+        # Only the interior of each long edge is within the contact shell.
+        m = Mesh(
+            [
+                [-1, 0, 0],
+                [1, 0, 0],
+                [0, 0, -1],
+                [0, -1, 0.001],
+                [0, 1, 0.001],
+                [0, 0, 1],
+            ],
+            [[0, 1, 2], [3, 4, 5]],
+        )
+        g = self.check_gradient(m)
+        np.testing.assert_allclose(g[:, 2], [0.25, 0.25, 0, -0.25, -0.25, 0], atol=1e-5)
+
+    def test_topology_exclusions(self):
+        m = cloth(2)
+        # Even the opposite corner of this quad is one edge from the other face.
+        np.testing.assert_array_equal(self.check_gradient(m, radius=0.1), 0)
+        with self.assertRaises(ValueError):
+            Contacts(m, 0)
+
+    def test_two_sheets(self):
+        m = two_sheets()
+        cpu = Solver(m, backend="cpu", iterations=5, self_collision=True)
+        gpu = Solver(m, device=self.device, iterations=5, self_collision=True)
+        cpu.step(3)
+        gpu.step(3)
+        result = gpu.positions()
+        np.testing.assert_allclose(result, cpu.positions(), atol=1e-5)
+        np.testing.assert_array_equal(result[m.pinned], m.rest[m.pinned])
+        self.assertGreater(result[~m.pinned, 1].min(), 0.0018)

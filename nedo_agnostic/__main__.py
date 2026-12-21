@@ -7,6 +7,7 @@ import wgpu
 
 from . import Mesh, Solver, beam, cloth
 from .gpu import device_for
+from .mesh import two_sheets
 from .network import DEFAULT
 
 
@@ -24,7 +25,7 @@ def surface(mesh):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Portable NeDO inference (static pins, optional ground; no self-collision)"
+        description="Portable NeDO inference (static pins, optional ground and discrete cloth contact)"
     )
     parser.add_argument("--list-adapters", action="store_true")
     parser.add_argument("--adapter", type=int, help="Index from --list-adapters")
@@ -32,7 +33,7 @@ def main(argv=None):
     scene = parser.add_mutually_exclusive_group()
     scene.add_argument(
         "--scene",
-        choices=["beam-mass-ratio", "beam-stiffness-ratio", "cloth"],
+        choices=["beam-mass-ratio", "beam-stiffness-ratio", "cloth", "two-sheets"],
         default="beam-mass-ratio",
     )
     scene.add_argument(
@@ -62,6 +63,22 @@ def main(argv=None):
     parser.add_argument(
         "--floor", type=float, help="Optional horizontal contact plane height (metres)"
     )
+    parser.add_argument(
+        "--self-collision",
+        action="store_true",
+        help="Enable discrete triangle cloth contact (automatic for two-sheets)",
+    )
+    parser.add_argument(
+        "--contact-radius",
+        type=float,
+        default=0.002,
+        help="Cloth contact distance in metres",
+    )
+    parser.add_argument(
+        "--compare-cpu",
+        action="store_true",
+        help="Report maximum vertex distance from a matching CPU simulation over saved frames",
+    )
     parser.add_argument("--output", type=Path, default=Path("outputs/demo"))
     args = parser.parse_args(argv)
     if args.list_adapters:
@@ -76,7 +93,9 @@ def main(argv=None):
         if args.backend != "webgpu" or not 0 <= args.adapter < len(adapters):
             parser.error("Choose a WebGPU index from --list-adapters")
         device = device_for(adapters[args.adapter])
-    is_beam = not args.mesh and args.scene != "cloth"
+    if args.compare_cpu and args.backend != "webgpu":
+        parser.error("--compare-cpu requires the webgpu backend")
+    is_beam = not args.mesh and args.scene.startswith("beam-")
     positions = None
     if args.mesh:
         with np.load(args.mesh, allow_pickle=False) as data:
@@ -84,25 +103,40 @@ def main(argv=None):
             positions = data.get("positions")
     elif is_beam:
         mesh = beam(args.scene == "beam-mass-ratio")
+    elif args.scene == "two-sheets":
+        mesh = two_sheets()
     else:
         mesh = cloth()
-    solver = Solver(
-        mesh,
-        device=device,
-        backend=args.backend,
-        weights=args.weights,
-        iterations=args.iterations,
-        dt=args.dt if args.dt is not None else (1 / 120 if is_beam else 1 / 300),
-        damping=8 if is_beam else 0,
-        floor=args.floor,
-        positions=positions,
-    )
+    contact = args.self_collision or args.scene == "two-sheets"
+    if contact and (
+        mesh.solid or not np.isfinite(args.contact_radius) or args.contact_radius <= 0
+    ):
+        parser.error("Self-collision needs a triangle mesh and positive finite radius")
+    options = {
+        "self_collision": contact,
+        "contact_radius": args.contact_radius,
+        "weights": args.weights,
+        "iterations": args.iterations,
+        "dt": args.dt if args.dt is not None else (1 / 120 if is_beam else 1 / 300),
+        "damping": 8 if is_beam else 0,
+        "floor": args.floor,
+        "positions": positions,
+    }
+    solver = Solver(mesh, device=device, backend=args.backend, **options)
+    reference = Solver(mesh, backend="cpu", **options) if args.compare_cpu else None
+    max_error = 0.0
     backend = solver.gpu.device.adapter.summary if solver.gpu else "NumPy CPU"
     print(f"{backend}: {len(mesh.rest)} vertices, {args.steps} steps", flush=True)
     frames = [solver.positions()]
     for _ in range(args.steps // args.stride):
         solver.step(args.stride)
         frames.append(solver.positions())
+        if reference:
+            reference.step(args.stride)
+            delta = frames[-1].astype("d") - reference.positions()
+            max_error = max(max_error, float(np.linalg.norm(delta, axis=1).max()))
+    if reference:
+        print(f"Maximum vertex error vs CPU: {max_error:.6g} m")
     args.output.mkdir(parents=True, exist_ok=True)
     steps = np.arange(0, args.steps + 1, args.stride)
     path = args.output / "rollout.npz"
@@ -110,7 +144,9 @@ def main(argv=None):
         path,
         positions=frames,
         faces=surface(mesh),
-        component_id=np.zeros(len(mesh.rest), int),
+        component_id=(~mesh.pinned).astype(int)
+        if args.scene == "two-sheets"
+        else np.zeros(len(mesh.rest), int),
         body_positions=np.empty((len(frames), 0, 3), "f"),
         body_faces=np.empty((0, 3), int),
         times=steps * solver.dt,
@@ -121,6 +157,9 @@ def main(argv=None):
                 "backend": backend,
                 "iterations": args.iterations,
                 "weights": args.weights.name,
+                "self_collision": contact,
+                "contact_radius": args.contact_radius if contact else None,
+                "max_vertex_error_m": max_error if reference else None,
             }
         ),
     )

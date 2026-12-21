@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from .contact import Contacts
 from .gpu import Compute, device_for, shader
 from .network import DEFAULT, Reference, load_weights
 from .physics import elastic, floor_gradient
@@ -22,6 +23,8 @@ class Solver:
         gravity=9.81,
         iterations=15,
         floor=None,
+        self_collision=False,
+        contact_radius=0.002,
         positions=None,
     ):
         if (
@@ -38,6 +41,7 @@ class Solver:
         self.iterations = iterations
         self.gravity = float(gravity)
         self.floor = floor
+        self.contacts = Contacts(mesh, contact_radius) if self_collision else None
         weights = load_weights(weights)
         x = np.array(mesh.rest if positions is None else positions, "f")
         if x.shape != mesh.rest.shape or not np.isfinite(x).all():
@@ -75,9 +79,10 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                     "finish": (gpu.groups, [0]),
                 },
             )
+            contacts = self.contacts.install(gpu, self.dt) if self.contacts else []
             self.commands = (
                 ["predict"]
-                + (["elasticity", "gradient"] + gpu.network) * iterations
+                + (["elasticity", "gradient"] + contacts + gpu.network) * iterations
                 + ["finish"]
             )
         else:
@@ -95,6 +100,8 @@ const FLOOR_Y: f32 = {float(floor or 0)};
             g[:, 1] += self.gravity * self.mesh.mass
             if self.floor is not None:
                 g += floor_gradient(x, self.x, self.floor, self.dt)
+            if self.contacts:
+                g += self.contacts.gradient(x, self.x, self.dt)
             x = self.net.apply(x, g + elastic(self.mesh, x))
         self.prev_v, self.v = self.v, (x - self.x) / self.dt
         self.x = x

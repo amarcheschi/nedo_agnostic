@@ -149,3 +149,13 @@ def cloth(side=9):
     rest = np.zeros((side**2, 3), "f")
     rest[:, [0, 2]] = np.indices(ids.shape).reshape(2, -1).T * 0.04
     return Mesh(rest, faces, np.isin(ids.ravel(), [0, side - 1]))
+
+
+def two_sheets():
+    """Free patch just inside the 2 mm contact shell of a fixed sheet."""
+    base, patch = cloth(7), cloth(5)
+    return Mesh(
+        np.vstack([base.rest, patch.rest + np.array([0.047, 0.0018, 0.053], "f")]),
+        np.vstack([base.elements, patch.elements + len(base.rest)]),
+        np.arange(len(base.rest) + len(patch.rest)) < len(base.rest),
+    )
