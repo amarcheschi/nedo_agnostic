@@ -36,29 +36,6 @@ fn near_vertex(i: u32, ids: vec3u) -> bool {
     }
     return false;
 }
-fn fraction(num: f32, den: f32) -> f32 { return clamp(num/max(den,1e-20),0.0,1.0); }
-fn triangle_weights(p:vec3f, x:vec3f, y:vec3f, z:vec3f) -> vec4f {
-    let u=y-x; let v=z-x; let n=cross(u,v); let area=dot(n,n);
-    if (area > 1e-20) {
-        let s=dot(cross(p-x,v),n)/area;
-        let t=dot(cross(u,p-x),n)/area;
-        if (min(min(s,t),1.0-s-t)>=0.0) { return vec4f(1,s+t-1.0,-s,-t); }
-    }
-    let xyz=array<vec3f,3>(x,y,z);
-    var best=1e38;
-    var bary=vec3f(0);
-    for (var i=0u; i<3u; i++) {
-        let j=(i+1u)%3u;
-        let d=xyz[j]-xyz[i];
-        let t=fraction(dot(p-xyz[i],d),dot(d,d));
-        let delta=p-(xyz[i]+t*d);
-        if (dot(delta,delta)<best) {
-            best=dot(delta,delta);
-            bary=vec3f(0); bary[i]=1.0-t; bary[j]=t;
-        }
-    }
-    return vec4f(1,-bary);
-}
 fn edge_weights(x:vec3f, y:vec3f, z:vec3f, t:vec3f) -> vec4f {
     let u=y-x; let v=t-z; let r=x-z;
     let uu=dot(u,u); let vv=dot(v,v); let uv=dot(u,v);
@@ -79,13 +56,17 @@ fn add_force(i:u32, value:f32) {
         old=result.old_value;
     }
 }
+fn add_vertex(i:u32, g:vec3f) {
+    add_force(3u*i, g.x);
+    add_force(3u*i+1u, g.y);
+    add_force(3u*i+2u, g.z);
+}
 fn scatter(ids:vec4u, coeff:vec4f) {
-    var sep=vec3f(0); var relative=vec3f(0);
-    for (var j=0u; j<4u; j++) {
-        let p=nodes[ids[j]];
-        sep+=coeff[j]*(p.x-nodes[ids.x].x);
-        relative+=coeff[j]*(p.x-p.start);
-    }
+    let p = nodes[ids.x]; let q = nodes[ids.y];
+    let r = nodes[ids.z]; let t = nodes[ids.w];
+    let sep = coeff.y*(q.x-p.x) + coeff.z*(r.x-p.x) + coeff.w*(t.x-p.x);
+    let relative = coeff.x*(p.x-p.start) + coeff.y*(q.x-q.start)
+                 + coeff.z*(r.x-r.start) + coeff.w*(t.x-t.start);
     let dist=length(sep);
     if (dist>=RADIUS || dist<=1e-10) { return; }
     let normal=sep/dist;
@@ -94,9 +75,10 @@ fn scatter(ids:vec4u, coeff:vec4f) {
     let slip=relative-dot(relative,normal)*normal;
     let ratio=min(length(slip)/(0.01*DT),1.0);
     let g=load*(0.6*ratio*(2.0-ratio)*slip/max(length(slip),1e-20)-normal);
-    for (var j=0u; j<4u; j++) {
-        for (var c=0u; c<3u; c++) { add_force(3u*ids[j]+c,coeff[j]*g[c]); }
-    }
+    add_vertex(ids.x, coeff.x*g);
+    add_vertex(ids.y, coeff.y*g);
+    add_vertex(ids.z, coeff.z*g);
+    add_vertex(ids.w, coeff.w*g);
 }
 
 @compute @workgroup_size(64)
@@ -131,7 +113,7 @@ fn contacts(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(64)
 fn apply_contact(@builtin(global_invocation_id) id:vec3u) {
     if (id.x>=N) { return; }
-    var g=nodes[id.x].g;
-    for (var c=0u; c<3u; c++) { g[c]+=bitcast<f32>(atomicLoad(&forces[id.x*3u+c])); }
-    nodes[id.x].g=g;
+    let i = 3u*id.x;
+    let bits = vec3u(atomicLoad(&forces[i]), atomicLoad(&forces[i+1u]), atomicLoad(&forces[i+2u]));
+    nodes[id.x].g += bitcast<vec3f>(bits);
 }

@@ -6,6 +6,7 @@ import numpy as np
 import wgpu
 
 from . import Mesh, Solver, beam, cloth
+from .body import Body, moving_platform
 from .gpu import device_for
 from .mesh import two_sheets
 from .network import DEFAULT
@@ -33,7 +34,13 @@ def main(argv=None):
     scene = parser.add_mutually_exclusive_group()
     scene.add_argument(
         "--scene",
-        choices=["beam-mass-ratio", "beam-stiffness-ratio", "cloth", "two-sheets"],
+        choices=[
+            "beam-mass-ratio",
+            "beam-stiffness-ratio",
+            "cloth",
+            "two-sheets",
+            "platform",
+        ],
         default="beam-mass-ratio",
     )
     scene.add_argument(
@@ -46,6 +53,11 @@ def main(argv=None):
         type=Path,
         default=DEFAULT,
         help="NeDO .npz or upstream .pt (requires torch)",
+    )
+    parser.add_argument(
+        "--body",
+        type=Path,
+        help="WebGPU collider NPZ: body_faces (outward winding), body_positions (static or one pose per step, last held)",
     )
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument(
@@ -107,6 +119,19 @@ def main(argv=None):
         mesh = two_sheets()
     else:
         mesh = cloth()
+    body = None
+    if args.body or args.scene == "platform":
+        if args.backend != "webgpu" or args.compare_cpu:
+            parser.error(
+                "Body collision uses WebGPU only. Omit --compare-cpu and --backend cpu."
+            )
+        if args.body:
+            if args.scene == "platform":
+                parser.error("Use either --body or --scene platform")
+            with np.load(args.body, allow_pickle=False) as data:
+                body = Body(data["body_positions"], data["body_faces"])
+        else:
+            body = moving_platform(args.steps)
     contact = args.self_collision or args.scene == "two-sheets"
     if contact and (
         mesh.solid or not np.isfinite(args.contact_radius) or args.contact_radius <= 0
@@ -122,7 +147,7 @@ def main(argv=None):
         "floor": args.floor,
         "positions": positions,
     }
-    solver = Solver(mesh, device=device, backend=args.backend, **options)
+    solver = Solver(mesh, body=body, device=device, backend=args.backend, **options)
     reference = Solver(mesh, backend="cpu", **options) if args.compare_cpu else None
     max_error = 0.0
     backend = solver.gpu.device.adapter.summary if solver.gpu else "NumPy CPU"
@@ -147,8 +172,10 @@ def main(argv=None):
         component_id=(~mesh.pinned).astype(int)
         if args.scene == "two-sheets"
         else np.zeros(len(mesh.rest), int),
-        body_positions=np.empty((len(frames), 0, 3), "f"),
-        body_faces=np.empty((0, 3), int),
+        body_positions=[body.pose(step) for step in steps]
+        if body
+        else np.empty((len(frames), 0, 3), "f"),
+        body_faces=body.faces if body else np.empty((0, 3), int),
         times=steps * solver.dt,
         saved_steps=steps,
         dt=solver.dt * args.stride,

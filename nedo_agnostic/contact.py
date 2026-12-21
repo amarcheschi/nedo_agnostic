@@ -139,5 +139,7 @@ const DT: f32 = {dt};
             "contacts": ((n + ne + 63) // 64, [0, 3, 9, 10, 11]),
             "apply_contact": (gpu.groups, [0, 11]),
         }
-        gpu.add(gpu.source + constants + shader("contact"), commands)
+        gpu.add(
+            gpu.source + constants + shader("geometry") + shader("contact"), commands
+        )
         return list(commands)

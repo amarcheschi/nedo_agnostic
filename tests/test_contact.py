@@ -1,6 +1,7 @@
 import unittest
 
 import numpy as np
+import wgpu
 
 from nedo_agnostic import Mesh, Solver, cloth
 from nedo_agnostic.contact import Contacts
@@ -70,6 +71,23 @@ class TestContacts(unittest.TestCase):
         np.testing.assert_array_equal(self.check_gradient(m, radius=0.1), 0)
         with self.assertRaises(ValueError):
             Contacts(m, 0)
+
+    def test_d3d12_contact_pipeline(self):
+        adapters = [
+            a
+            for a in wgpu.gpu.enumerate_adapters_sync()
+            if a.info["backend_type"] == "D3D12"
+        ]
+        if not adapters:
+            self.skipTest("No D3D12 adapter")
+        solver = Solver(
+            two_sheets(),
+            device=device_for(adapters[0]),
+            self_collision=True,
+            iterations=5,
+        )
+        solver.step(6)
+        self.assertTrue(np.isfinite(solver.positions()).all())
 
     def test_two_sheets(self):
         m = two_sheets()

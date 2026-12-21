@@ -26,6 +26,7 @@ class Solver:
         self_collision=False,
         contact_radius=0.002,
         positions=None,
+        body=None,
     ):
         if (
             not np.isfinite([dt, damping, gravity, floor or 0]).all()
@@ -35,6 +36,10 @@ class Solver:
             raise ValueError("Invalid timestep, damping, gravity or floor")
         if not isinstance(iterations, int) or iterations < 1:
             raise ValueError("iterations must be positive")
+        if body is not None and backend != "webgpu":
+            raise ValueError("Moving mesh contact requires WebGPU")
+        self.body = body
+        self.step_index = 0
         self.mesh = mesh
         self.dt = float(dt)
         self.damped_dt = dt * math.exp(-damping * dt)
@@ -80,11 +85,13 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 },
             )
             contacts = self.contacts.install(gpu, self.dt) if self.contacts else []
-            self.commands = (
-                ["predict"]
-                + (["elasticity", "gradient"] + contacts + gpu.network) * iterations
-                + ["finish"]
-            )
+            prepare = ["predict"]
+            if body is not None:
+                self.pose_buffer = body.install(gpu, self.dt)
+                prepare.append("body_query")
+                contacts.append("body_gradient")
+            iterate = ["elasticity", "gradient"] + contacts + gpu.network
+            self.commands = prepare + iterate * iterations + ["finish"]
         else:
             raise ValueError("Expected webgpu or cpu")
 
@@ -112,9 +119,12 @@ const FLOOR_Y: f32 = {float(floor or 0)};
             raise ValueError("count must be positive")
         for _ in range(count):
             if self.gpu:
+                if self.body is not None:
+                    self.body.upload_step(self.gpu, self.pose_buffer, self.step_index)
                 self.gpu.run(self.commands)
             else:
                 self._cpu_step()
+            self.step_index += 1
 
     def positions(self):
         x = self.gpu.read()[:, 0, :3] if self.gpu else self.x
