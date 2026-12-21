@@ -51,11 +51,15 @@ class Body:
         f = np.float32((time - self.times[i]) / (self.times[i + 1] - self.times[i]))
         return (1 - f) * self.positions[i] + f * self.positions[i + 1]
 
+    def vertex_bounds(self):
+        return self.positions.min(0), self.positions.max(0)
+
     def hierarchy(self):
         # Swept bounds enclose the entire clip, so traversal needs no per-frame
         # rebuild or GPU->CPU synchronization. Preorder skip links replace a stack.
-        lo = self.positions.min(0)[self.faces].min(1)
-        hi = self.positions.max(0)[self.faces].max(1)
+        low, high = self.vertex_bounds()
+        lo = low[self.faces].min(1)
+        hi = high[self.faces].max(1)
         centers = (lo + hi) * 0.5
         tree, ordered = [], []
 

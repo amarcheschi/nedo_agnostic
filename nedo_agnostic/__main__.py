@@ -48,13 +48,14 @@ def main(argv=None):
             "panels",
             "attached",
             "twist",
+            "sphere",
         ],
         default="beam-mass-ratio",
     )
     scene.add_argument(
         "--config",
         type=Path,
-        help="Upstream YAML plan for a prescribed garment sequence",
+        help="Upstream YAML plan for a garment, twist or cloth_sphere",
     )
     scene.add_argument(
         "--scene-dir",
@@ -165,9 +166,9 @@ def main(argv=None):
         parser.error(
             "The built-in twist has no body contact; use --config for custom motion"
         )
-    if args.body and args.scene in ("attached", "platform"):
+    if args.body and args.scene in ("attached", "platform", "sphere"):
         parser.error("The chosen scene already includes a body")
-    if (args.body or args.scene in ("attached", "platform")) and (
+    if (args.body or args.scene in ("attached", "platform", "sphere")) and (
         args.backend != "webgpu" or args.compare_cpu
     ):
         parser.error("Body collision requires WebGPU without --compare-cpu")
@@ -177,6 +178,10 @@ def main(argv=None):
     layers = args.scene in ("two-sheets", "impact")
     positions = velocities = anchors = body = motion = None
     try:
+        if args.scene == "sphere":
+            from .sphere import cloth_sphere
+
+            mesh, body = cloth_sphere(plan)
         if args.body:
             body = load_body(args.body, plan.get("exclude_hand_contact", False))
         if args.mesh:
@@ -220,7 +225,7 @@ def main(argv=None):
         mesh = panels()
     elif args.scene == "two-sheets":
         mesh = two_sheets()
-    elif not args.mesh and not twist:
+    elif not args.mesh and not twist and args.scene != "sphere":
         mesh = cloth()
     if args.scene == "platform":
         body = moving_platform(args.steps)

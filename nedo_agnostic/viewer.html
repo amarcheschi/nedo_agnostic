@@ -10,9 +10,11 @@ section{background:#131c23;justify-content:center}footer{border-top:1px solid #3
 <header><b>NeDO</b><span>Rollout inspector</span><output id="stats"></output><button id="reset">Reset view</button></header>
 <main><canvas></canvas><div id="error"></div><aside>Drag to orbit · Shift + drag to pan · Scroll to zoom</aside></main>
 <section>
+<select id="layer" aria-label="Visible component"><option value="-1">All layers</option></select>
 <label><input type="checkbox" checked id="solid"> Solid</label>
 <label><input type="checkbox" checked id="wire"> Wireframe</label>
 <label><input type="checkbox" checked id="body"> Body</label>
+<label><input type="checkbox" id="bodyWire"> Body wireframe</label>
 <label style="color:#ffbd63"><input type="checkbox" checked id="seam"> Stitches</label>
 <label style="color:#e3ff70"><input type="checkbox" checked id="anchor"> Attachments</label>
 <label style="color:#f490e9"><input type="checkbox" checked id="pins"> Moving pins</label>
@@ -38,6 +40,7 @@ function shader(type, source){
 shader(gl.VERTEX_SHADER,`#version 300 es
 layout(location=0) in vec3 position;
 layout(location=1) in float component;
+uniform float selectedLayer;
 uniform vec3 center;
 uniform vec4 camera;
 uniform vec2 scale;
@@ -50,6 +53,7 @@ void main(){
   float z=s.x*p.x+c.x*p.z;
   viewPos=vec3(c.x*p.x-s.x*p.z,c.y*p.y-s.y*z,s.y*p.y+c.y*z);
   gl_Position=vec4(viewPos.xy*scale+camera.zw,-viewPos.z/(radius*12.),1.);
+  if(selectedLayer>=0. && component!=selectedLayer) gl_Position=vec4(2.,2.,2.,1.);
   gl_PointSize=8.;
   color=tint.x<0.? vec3(.58)+.36*cos(vec3(3.25,1.1,.2)+component*2.4) : tint;
 }`);
@@ -83,18 +87,25 @@ const body=decode('body'), bodyFaces=decode('bodyFaces',Uint32Array);
 const seams=decode('seams',Uint32Array), ratios=decode('ratios');
 const pins=decode('pins',Uint32Array);
 const targets=decode('targets'), ids=decode('ids',Uint32Array);
-const lines=new Uint32Array(faces.length*2);
-for(let i=0;i<faces.length;i+=3){
-  const [a,b,c]=faces.subarray(i,i+3); lines.set([a,b,b,c,c,a],2*i);
+const components = new Set(groups);
+$('layer').hidden = components.size < 2;
+for(let i=0;i<components.size;i++) $('layer').add(new Option(`Layer ${i+1}`,i));
+$('layer').onchange=render;
+function wireIndices(triangles){
+  const lines=new Uint32Array(triangles.length*2);
+  for(let i=0;i<triangles.length;i+=3){
+    const [a,b,c]=triangles.subarray(i,i+3); lines.set([a,b,b,c,c,a],2*i);
+  }
+  return indices(lines);
 }
 $('stats').textContent=`${groups.length.toLocaleString()} vertices · ${faces.length/3} triangles`;
-for(const [key,n] of [['body',bodyFaces.length],['seam',ratios.length],['anchor',ids.length],['pins',pins.length]]) $(key).parentElement.hidden=!n;
+for(const [key,n] of [['body',bodyFaces.length],['bodyWire',bodyFaces.length],['seam',ratios.length],['anchor',ids.length],['pins',pins.length]]) $(key).parentElement.hidden=!n;
 function indices(array){
   const buffer=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,array,gl.STATIC_DRAW);
   return {buffer,count:array.length};
 }
-const surface=indices(faces), edges=indices(lines), collider=indices(bodyFaces);
+const surface=indices(faces), edges=wireIndices(faces), collider=indices(bodyFaces), bodyEdges=wireIndices(bodyFaces);
 function attribute(index,size,array,buffer){
   gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
   gl.bufferData(gl.ARRAY_BUFFER,array,gl.DYNAMIC_DRAW);
@@ -126,10 +137,16 @@ function render(){
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1,1);
   gl.disableVertexAttribArray(1);
-  if($('body').checked && collider.count){setPoints(slice(body));draw(collider,[.29,.36,.42]);}
+  gl.uniform1f(uniform('selectedLayer'),-1);
+  if($('body').checked && collider.count){
+    setPoints(slice(body));draw(collider,[.29,.36,.42]);
+    if($('bodyWire').checked) draw(bodyEdges,[.55,.65,.75],true);
+  }
+  gl.uniform1f(uniform('selectedLayer'),Number($('layer').value));
   const p=slice(positions); setPoints(p); gl.enableVertexAttribArray(1);
   if($('solid').checked) draw(surface,[-1,0,0]);
   if($('wire').checked) draw(edges,$('solid').checked?[.09,.19,.25]:[.5,.9,1],true);
+  gl.uniform1f(uniform('selectedLayer'),-1);
   gl.disableVertexAttribArray(1); gl.disable(gl.DEPTH_TEST);
   if($('seam').checked && ratios.length){
     const links=new Float32Array(ratios.length*6);

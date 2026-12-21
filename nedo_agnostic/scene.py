@@ -31,8 +31,7 @@ def place_panels(rest, positions, components):
     return result
 
 
-def load_garment(path, plan=None):
-    plan = plan or {}
+def fabric_options(plan):
     material = plan.get("material", {})
     fabric = {
         name: float(material[key])
@@ -46,6 +45,12 @@ def load_garment(path, plan=None):
     }
     if any(not np.isfinite(v) or v < 0 for v in fabric.values()):
         raise ValueError("Invalid garment material")
+    return fabric
+
+
+def load_garment(path, plan=None):
+    plan = plan or {}
+    fabric = fabric_options(plan)
     with np.load(path, allow_pickle=False) as data:
         positions = (
             data["positions"] if "positions" in data else data.get("cloth_positions")

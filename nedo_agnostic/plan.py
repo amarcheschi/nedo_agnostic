@@ -53,15 +53,16 @@ def _read(path):
 
 def load_plan(path):
     plan = _read(path)
-    if not isinstance(plan.get("sequence"), str) or (
-        "scene" in plan
-        and (
-            not isinstance(plan["scene"], dict) or plan["scene"].get("type") != "twist"
-        )
+    scene = plan.get("scene")
+    if "scene" in plan and (
+        not isinstance(scene, dict)
+        or scene.get("type") not in ("twist", "cloth_sphere")
     ):
-        raise ValueError(
-            "--config requires a garment sequence; use --scene for built-in demos"
-        )
+        raise ValueError("Expected a garment sequence, twist or cloth_sphere plan")
+    if not isinstance(plan.get("sequence"), str) and not (
+        scene and scene["type"] == "cloth_sphere"
+    ):
+        raise ValueError("Missing garment sequence")
     if plan.get("deformable_body") or plan.get("joint_body"):
         raise ValueError(
             "Only prescribed motion is supported, not coupled body deformation"
@@ -76,6 +77,10 @@ def load_plan(path):
 
 def configure(args):
     plan = load_plan(args.config) if args.config else {}
+    if args.scene == "sphere":
+        from .sphere import sphere_demo
+
+        plan = sphere_demo()
     if args.scene == "twist":
         plan = {
             "scene": {
@@ -97,8 +102,11 @@ def configure(args):
     material = plan.get("material", {})
     p = plan.get("physics", {})
     solver = plan.get("solver", {})
-    if args.config:
+    if plan.get("scene", {}).get("type") == "cloth_sphere":
+        args.scene = "sphere"
+    elif args.config:
         args.scene_dir = args.config.parent / plan["sequence"]
+    if args.config or args.scene == "sphere":
         args.dt = args.dt if args.dt is not None else p.get("dt", 1 / 300)
         if not math.isfinite(args.dt) or args.dt <= 0:
             raise ValueError("Invalid plan timestep")
