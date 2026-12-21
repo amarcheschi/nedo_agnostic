@@ -53,7 +53,12 @@ def _read(path):
 
 def load_plan(path):
     plan = _read(path)
-    if not isinstance(plan.get("sequence"), str) or "scene" in plan:
+    if not isinstance(plan.get("sequence"), str) or (
+        "scene" in plan
+        and (
+            not isinstance(plan["scene"], dict) or plan["scene"].get("type") != "twist"
+        )
+    ):
         raise ValueError(
             "--config requires a garment sequence; use --scene for built-in demos"
         )
@@ -71,6 +76,24 @@ def load_plan(path):
 
 def configure(args):
     plan = load_plan(args.config) if args.config else {}
+    if args.scene == "twist":
+        plan = {
+            "scene": {
+                "type": "twist",
+                "turns_per_side": 0.25,
+                "angular_velocity": math.pi,
+            },
+            "physics": {
+                "gravity": 0.0,
+                "body_contact_stiffness": 0.0,
+                "cloth_contact_radius": 0.0015,
+            },
+            "material": {"friction": 0.2},
+            "solver": {"iterations": 8},
+            "save_stride": 2,
+        }
+        args.dt = args.dt if args.dt is not None else 1 / 300
+        args.self_collision = True
     material = plan.get("material", {})
     p = plan.get("physics", {})
     solver = plan.get("solver", {})
@@ -83,7 +106,7 @@ def configure(args):
         args.self_collision = (
             p.get("cloth_contact_stiffness", 1000) > 0 or args.self_collision
         )
-    elif args.steps is None:
+    elif args.steps is None and args.scene != "twist":
         args.steps = 12
     if args.stride is None:
         args.stride = plan.get("save_stride", 1)

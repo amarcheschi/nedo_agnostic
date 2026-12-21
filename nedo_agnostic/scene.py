@@ -1,5 +1,7 @@
 """Garment placement and scene data adapted from zhojyu/nedo@7fdfb8c scene.py (Apache-2.0)."""
 
+import math
+
 import numpy as np
 
 from .body import Attachments, Body
@@ -127,3 +129,47 @@ def attached_panels():
         np.tile([0, 0, 0.003], (len(ids), 1)),
     )
     return mesh, positions, body, anchors
+
+
+class Twist:
+    """Counter-rotate the two end rings as in zhojyu/nedo examples/scenes.py."""
+
+    def __init__(self, mesh, dt, turns_per_side, angular_velocity):
+        if mesh.solid or not all(
+            math.isfinite(v) and v > 0 for v in (dt, turns_per_side, angular_velocity)
+        ):
+            raise ValueError(
+                "Twist requires cloth and positive timestep, turns and angular velocity"
+            )
+        y = mesh.rest[:, 1]
+        mask = np.isclose(y, y.min()) | np.isclose(y, y.max())
+        if mask.all() or not y.min() < 0 < y.max():
+            raise ValueError(
+                "Twist needs free vertices and ends on opposite sides of y=0"
+            )
+        mesh.pinned = mask
+        self.initial = mesh.rest[mask]
+        self.increment = angular_velocity * dt
+        self.steps = round(math.tau * turns_per_side / self.increment) + 1
+
+    def __call__(self, step):
+        # Upstream holds the first step at rest and clamps at the last full step.
+        angle = min(max(step - 1, 0), self.steps - 1) * self.increment
+        c = math.cos(angle)
+        x, y, z = self.initial.T
+        s = np.sign(y) * math.sin(angle)
+        return np.column_stack((c * x + s * z, y, c * z - s * x))
+
+
+def twist_strip():
+    rows, cols = 17, 7
+    y, x = np.indices((rows, cols)).reshape(2, -1)
+    rest = np.column_stack((x - cols // 2, y - rows // 2, np.zeros_like(x))) * 0.035
+    a = np.arange(rows * cols).reshape(rows, cols)[:-1, :-1].ravel()
+    faces = np.vstack(
+        (
+            np.column_stack((a, a + 1, a + cols)),
+            np.column_stack((a + cols, a + 1, a + cols + 1)),
+        )
+    )
+    return Mesh(rest, faces, density=0.4, stretch=50.0, area=50.0, bending=0.005)

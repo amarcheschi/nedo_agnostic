@@ -15,6 +15,7 @@ section{background:#131c23;justify-content:center}footer{border-top:1px solid #3
 <label><input type="checkbox" checked id="body"> Body</label>
 <label style="color:#ffbd63"><input type="checkbox" checked id="seam"> Stitches</label>
 <label style="color:#e3ff70"><input type="checkbox" checked id="anchor"> Attachments</label>
+<label style="color:#f490e9"><input type="checkbox" checked id="pins"> Moving pins</label>
 </section>
 <footer><button id="back" aria-label="Previous frame">◀</button><button id="play">Play</button><button id="next" aria-label="Next frame">▶</button>
 <input id="seek" aria-label="Frame" type="range" min="0" value="0"><output id="clock"></output>
@@ -80,13 +81,14 @@ const times=data.times, count=times.length;
 const positions=decode('positions'), faces=decode('faces',Uint32Array), groups=decode('groups');
 const body=decode('body'), bodyFaces=decode('bodyFaces',Uint32Array);
 const seams=decode('seams',Uint32Array), ratios=decode('ratios');
+const pins=decode('pins',Uint32Array);
 const targets=decode('targets'), ids=decode('ids',Uint32Array);
 const lines=new Uint32Array(faces.length*2);
 for(let i=0;i<faces.length;i+=3){
   const [a,b,c]=faces.subarray(i,i+3); lines.set([a,b,b,c,c,a],2*i);
 }
 $('stats').textContent=`${groups.length.toLocaleString()} vertices · ${faces.length/3} triangles`;
-for(const [key,n] of [['body',bodyFaces.length],['seam',ratios.length],['anchor',ids.length]]) $(key).parentElement.hidden=!n;
+for(const [key,n] of [['body',bodyFaces.length],['seam',ratios.length],['anchor',ids.length],['pins',pins.length]]) $(key).parentElement.hidden=!n;
 function indices(array){
   const buffer=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,array,gl.STATIC_DRAW);
@@ -138,6 +140,12 @@ function render(){
       }
     });
     markers(links,[1,.67,.16]);
+  }
+  if($('pins').checked && pins.length){
+    const points=new Float32Array(pins.length*3);
+    pins.forEach((v,i)=>points.set(p.subarray(v*3,v*3+3),i*3));
+    setPoints(points); style([.96,.56,.91],false);
+    gl.drawArrays(gl.POINTS,0,pins.length);
   }
   if($('anchor').checked && ids.length){
     const links=new Float32Array(ids.length*6), goals=slice(targets);

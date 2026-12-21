@@ -12,7 +12,7 @@ from .gpu import device_for
 from .mesh import panels, two_sheets
 from .network import DEFAULT
 from .plan import configure
-from .scene import attached_panels, load_body, load_garment
+from .scene import Twist, attached_panels, load_body, load_garment, twist_strip
 from .viewer import export_viewer
 
 
@@ -30,7 +30,7 @@ def surface(mesh):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Portable NeDO inference (static pins, optional ground and discrete cloth contact)"
+        description="Portable NeDO inference (static or moving pins, optional ground and discrete cloth contact)"
     )
     parser.add_argument("--list-adapters", action="store_true")
     parser.add_argument("--adapter", type=int, help="Index from --list-adapters")
@@ -47,6 +47,7 @@ def main(argv=None):
             "platform",
             "panels",
             "attached",
+            "twist",
         ],
         default="beam-mass-ratio",
     )
@@ -153,11 +154,17 @@ def main(argv=None):
         device = device_for(adapters[args.adapter])
     if args.compare_cpu and args.backend != "webgpu":
         parser.error("--compare-cpu requires the webgpu backend")
+    twist = plan.get("scene", {}).get("type") == "twist"
     if args.scene_dir:
         if args.body:
             parser.error("Do not combine --scene-dir and --body")
         args.mesh = args.scene_dir / "garment.npz"
-        args.body = args.scene_dir / "body.npz"
+        if not twist or settings.body_stiffness or plan.get("attachment_stiffness"):
+            args.body = args.scene_dir / "body.npz"
+    if args.body and args.scene == "twist":
+        parser.error(
+            "The built-in twist has no body contact; use --config for custom motion"
+        )
     if args.body and args.scene in ("attached", "platform"):
         parser.error("The chosen scene already includes a body")
     if (args.body or args.scene in ("attached", "platform")) and (
@@ -168,13 +175,27 @@ def main(argv=None):
     if args.dat and (args.backend != "webgpu" or args.compare_cpu):
         parser.error("--dat requires WebGPU without --compare-cpu")
     layers = args.scene in ("two-sheets", "impact")
-    positions = velocities = anchors = body = None
+    positions = velocities = anchors = body = motion = None
     try:
         if args.body:
             body = load_body(args.body, plan.get("exclude_hand_contact", False))
         if args.mesh:
             mesh, positions, velocities, anchors = load_garment(args.mesh, plan)
-    except (ValueError, KeyError, OSError) as exc:
+        if twist:
+            if not args.mesh:
+                mesh = twist_strip()
+            scene_options = plan["scene"]
+            motion = Twist(
+                mesh,
+                args.dt,
+                scene_options["turns_per_side"],
+                scene_options["angular_velocity"],
+            )
+            if args.steps is None:
+                args.steps = motion.steps + round(
+                    plan.get("hold_seconds", 0.0) / args.dt
+                )
+    except (ValueError, TypeError, KeyError, OSError) as exc:
         parser.error(str(exc))
     if args.steps is None:
         if body.times is None:
@@ -199,7 +220,7 @@ def main(argv=None):
         mesh = panels()
     elif args.scene == "two-sheets":
         mesh = two_sheets()
-    elif not args.mesh:
+    elif not args.mesh and not twist:
         mesh = cloth()
     if args.scene == "platform":
         body = moving_platform(args.steps)
@@ -219,6 +240,7 @@ def main(argv=None):
         "damping": physics.get("damping_rate", 8 if is_beam else 0),
         "floor": args.floor,
         "positions": positions,
+        "pin_motion": motion,
         "velocities": velocities,
         "dat": args.dat,
     }
@@ -262,11 +284,20 @@ def main(argv=None):
         else np.empty((len(frames), 0, 3), "f")
     )
     extra = {}
+    if motion is not None:
+        ids = np.flatnonzero(mesh.pinned)
+        pin_targets = np.stack([motion(int(step)) for step in steps])
+        pin_error = max(
+            np.linalg.norm(frame[ids] - target, axis=1).max()
+            for frame, target in zip(frames[1:], pin_targets[1:], strict=True)
+        )
+        print(f"Maximum moving pin error over saved steps: {pin_error * 1000:.6f} mm")
+        extra.update(pin_vertex_ids=ids, pin_targets=pin_targets)
     if anchors is not None:
         targets = np.stack([anchors.targets(pose) for pose in poses])
         errors = np.linalg.norm(frames[-1][anchors.cloth_ids] - targets[-1], axis=1)
         print(f"Final maximum attachment error: {errors.max() * 1000:.4f} mm")
-        extra = {"cloth_vertex_ids": anchors.cloth_ids, "attachment_targets": targets}
+        extra.update(cloth_vertex_ids=anchors.cloth_ids, attachment_targets=targets)
 
     np.savez(
         path,

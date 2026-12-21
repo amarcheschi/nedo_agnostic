@@ -32,6 +32,7 @@ class Solver:
         positions=None,
         body=None,
         attachments=None,
+        pin_motion=None,
     ):
         if (
             not np.isfinite([dt, damping, gravity, floor or 0]).all()
@@ -47,6 +48,13 @@ class Solver:
             raise ValueError("Moving mesh contact requires WebGPU")
         if dat and backend != "webgpu":
             raise ValueError("DAT requires WebGPU")
+        if pin_motion is not None and (
+            not callable(pin_motion) or not mesh.pinned.any()
+        ):
+            raise ValueError(
+                "Moving pins require a target function and pinned vertices"
+            )
+        self.pin_motion = pin_motion
         self.body = body
         self.step_index = 0
         self.mesh = mesh
@@ -116,6 +124,17 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 if attachments is not None:
                     prepare.append("attachment_targets")
                     contacts.append("attachment_gradient")
+            if pin_motion is not None:
+                self.pin_data = np.zeros((np.count_nonzero(mesh.pinned), 4), "f")
+                self.pin_data[:, 3].view("u4")[:] = np.flatnonzero(mesh.pinned)
+                binding = len(gpu.buffers)
+                self.pin_buffer = gpu.upload(self.pin_data)
+                gpu.buffers.append(self.pin_buffer)
+                gpu.add(
+                    gpu.source + shader("pins").replace("BIND_PINS", str(binding)),
+                    {"prescribe": ((len(self.pin_data) + 63) // 64, [0, binding])},
+                )
+                prepare.insert(0, "prescribe")
             iterate = ["elasticity", "gradient"] + contacts + network
             self.commands = prepare + iterate * iterations + ["finish"]
         else:
@@ -144,6 +163,20 @@ const FLOOR_Y: f32 = {float(floor or 0)};
         if not isinstance(count, int) or count < 1:
             raise ValueError("count must be positive")
         for _ in range(count):
+            if self.pin_motion is not None:
+                targets = np.asarray(self.pin_motion(self.step_index + 1), "f")
+                if (
+                    targets.shape != (np.count_nonzero(self.mesh.pinned), 3)
+                    or not np.isfinite(targets).all()
+                ):
+                    raise ValueError("Expected one finite 3D target per pinned vertex")
+                if self.gpu:
+                    self.pin_data[:, :3] = targets
+                    self.gpu.device.queue.write_buffer(
+                        self.pin_buffer, 0, self.pin_data
+                    )
+                else:
+                    self.x[self.mesh.pinned] = targets
             if self.gpu:
                 if self.body is not None:
                     self.body.upload_step(

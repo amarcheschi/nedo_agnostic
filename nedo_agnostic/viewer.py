@@ -66,6 +66,7 @@ def _payload(data):
     ratios = np.asarray(data.get("stitch_ratio", []), "<f4")
     if ratios.shape != (len(seams),) or not np.isfinite(ratios).all():
         raise ValueError("Invalid stitch ratios")
+    pins = _indices(data.get("pin_vertex_ids", np.empty(0))[:, None], n, 1)
     targets = _points(data.get("attachment_targets", empty), frames)
     ids = _indices(data.get("cloth_vertex_ids", np.empty(0))[:, None], n, 1)
     if len(ids) != targets.shape[1]:
@@ -81,6 +82,7 @@ def _payload(data):
         "body": _encode(body),
         "bodyFaces": _encode(bf),
         "groups": _encode(groups.astype("<f4")),
+        "pins": _encode(pins),
         "seams": _encode(seams),
         "ratios": _encode(ratios),
         "targets": _encode(targets),
