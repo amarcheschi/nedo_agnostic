@@ -5,11 +5,12 @@ from pathlib import Path
 import numpy as np
 import wgpu
 
-from . import Mesh, Solver, beam, cloth
-from .body import Body, moving_platform
+from . import Solver, beam, cloth
+from .body import moving_platform
 from .gpu import device_for
 from .mesh import panels, two_sheets
 from .network import DEFAULT
+from .scene import attached_panels, load_body, load_garment
 
 
 def surface(mesh):
@@ -42,8 +43,14 @@ def main(argv=None):
             "impact",
             "platform",
             "panels",
+            "attached",
         ],
         default="beam-mass-ratio",
+    )
+    scene.add_argument(
+        "--scene-dir",
+        type=Path,
+        help="Directory containing garment.npz and body.npz (WebGPU)",
     )
     scene.add_argument(
         "--mesh",
@@ -59,7 +66,7 @@ def main(argv=None):
     parser.add_argument(
         "--body",
         type=Path,
-        help="WebGPU collider NPZ: body_faces (outward winding), body_positions (static or one pose per step, last held)",
+        help="WebGPU collider NPZ: body_faces (outward winding), body_positions (static, timestamped or one pose per step, last held)",
     )
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument(
@@ -114,32 +121,33 @@ def main(argv=None):
         device = device_for(adapters[args.adapter])
     if args.compare_cpu and args.backend != "webgpu":
         parser.error("--compare-cpu requires the webgpu backend")
+    if args.scene_dir:
+        if args.body:
+            parser.error("Do not combine --scene-dir and --body")
+        args.mesh = args.scene_dir / "garment.npz"
+        args.body = args.scene_dir / "body.npz"
+    if args.body and args.scene in ("attached", "platform"):
+        parser.error("The chosen scene already includes a body")
+    if (args.body or args.scene in ("attached", "platform")) and (
+        args.backend != "webgpu" or args.compare_cpu
+    ):
+        parser.error("Body collision requires WebGPU without --compare-cpu")
     is_beam = not args.mesh and args.scene.startswith("beam-")
     if args.dat and (args.backend != "webgpu" or args.compare_cpu):
         parser.error("--dat requires WebGPU without --compare-cpu")
     layers = args.scene in ("two-sheets", "impact")
-    positions = velocities = None
-    if args.mesh:
-        with np.load(args.mesh, allow_pickle=False) as data:
-            mesh = Mesh(
-                data["rest"],
-                data["elements"] if "elements" in data else data["triangles"],
-                data.get("pinned"),
-                stitch_indices=data.get("stitch_indices"),
-                stitch_ratio=data.get("stitch_ratio"),
-                stitch_stiffness=data.get("stitch_stiffness", 100.0),
-                component_id=data.get("component_id"),
-            )
-            positions = (
-                data["positions"]
-                if "positions" in data
-                else data.get("cloth_positions")
-            )
-            velocities = (
-                data["velocities"]
-                if "velocities" in data
-                else data.get("cloth_velocities")
-            )
+    positions = velocities = anchors = body = None
+    try:
+        if args.body:
+            body = load_body(args.body)
+        if args.mesh:
+            mesh, positions, velocities, anchors = load_garment(args.mesh)
+    except (ValueError, KeyError, OSError) as exc:
+        parser.error(str(exc))
+    if anchors is not None and body is None:
+        parser.error("Garment attachments require --body or --scene-dir")
+    if args.scene == "attached":
+        mesh, positions, body, anchors = attached_panels()
     elif is_beam:
         mesh = beam(args.scene == "beam-mass-ratio")
     elif args.scene == "impact":
@@ -150,21 +158,10 @@ def main(argv=None):
         mesh = panels()
     elif args.scene == "two-sheets":
         mesh = two_sheets()
-    else:
+    elif not args.mesh:
         mesh = cloth()
-    body = None
-    if args.body or args.scene == "platform":
-        if args.backend != "webgpu" or args.compare_cpu:
-            parser.error(
-                "Body collision uses WebGPU only. Omit --compare-cpu and --backend cpu."
-            )
-        if args.body:
-            if args.scene == "platform":
-                parser.error("Use either --body or --scene platform")
-            with np.load(args.body, allow_pickle=False) as data:
-                body = Body(data["body_positions"], data["body_faces"])
-        else:
-            body = moving_platform(args.steps)
+    if args.scene == "platform":
+        body = moving_platform(args.steps)
     contact = args.self_collision or args.dat or layers
     if contact and (
         mesh.solid or not np.isfinite(args.contact_radius) or args.contact_radius <= 0
@@ -182,7 +179,14 @@ def main(argv=None):
         "velocities": velocities,
         "dat": args.dat,
     }
-    solver = Solver(mesh, body=body, device=device, backend=args.backend, **options)
+    solver = Solver(
+        mesh,
+        body=body,
+        attachments=anchors,
+        device=device,
+        backend=args.backend,
+        **options,
+    )
     reference = Solver(mesh, backend="cpu", **options) if args.compare_cpu else None
     max_error = 0.0
     backend = solver.gpu.device.adapter.summary if solver.gpu else "NumPy CPU"
@@ -209,6 +213,18 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=True)
     steps = np.arange(0, args.steps + 1, args.stride)
     path = args.output / "rollout.npz"
+    poses = (
+        [body.pose(step, solver.dt) for step in steps]
+        if body
+        else np.empty((len(frames), 0, 3), "f")
+    )
+    extra = {}
+    if anchors is not None:
+        targets = np.stack([anchors.targets(pose) for pose in poses])
+        errors = np.linalg.norm(frames[-1][anchors.cloth_ids] - targets[-1], axis=1)
+        print(f"Final maximum attachment error: {errors.max() * 1000:.4f} mm")
+        extra = {"cloth_vertex_ids": anchors.cloth_ids, "attachment_targets": targets}
+
     np.savez(
         path,
         positions=frames,
@@ -217,9 +233,8 @@ def main(argv=None):
         stitch_indices=mesh.stitch_indices,
         stitch_ratio=mesh.stitch_ratio,
         stitch_stiffness=mesh.stitch_stiffness,
-        body_positions=[body.pose(step) for step in steps]
-        if body
-        else np.empty((len(frames), 0, 3), "f"),
+        body_positions=poses,
+        **extra,
         body_faces=body.faces if body else np.empty((0, 3), int),
         times=steps * solver.dt,
         saved_steps=steps,

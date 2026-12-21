@@ -1,0 +1,102 @@
+"""Garment placement and scene data adapted from zhojyu/nedo@7fdfb8c scene.py (Apache-2.0)."""
+
+import numpy as np
+
+from .body import Attachments, Body
+from .mesh import Mesh, panels
+
+
+def place_panels(rest, positions, components):
+    """Fit a proper rigid transform per pattern piece without baking in strain."""
+    rest = np.asarray(rest, "d")
+    if (
+        rest.ndim != 2
+        or rest.shape[1] != 3
+        or positions.shape != rest.shape
+        or components.shape != (len(rest),)
+    ):
+        raise ValueError("Invalid panel rest, placement or component dimensions")
+    result = np.empty_like(rest)
+    for component in np.unique(components):
+        mask = components == component
+        src = rest[mask]
+        dst = positions[mask]
+        centered = src - src.mean(0)
+        left, _, right = np.linalg.svd(centered.T @ (dst - dst.mean(0)))
+        if np.linalg.det(left @ right) < 0:
+            right[-1] *= -1
+        result[mask] = centered @ (left @ right) + dst.mean(0)
+    return result
+
+
+def load_garment(path):
+    with np.load(path, allow_pickle=False) as data:
+        positions = (
+            data["positions"] if "positions" in data else data.get("cloth_positions")
+        )
+        velocities = (
+            data["velocities"] if "velocities" in data else data.get("cloth_velocities")
+        )
+        components = data.get("component_id")
+        rest = data["rest"]
+        stitches = data.get("stitch_indices")
+        if stitches is not None and not stitches.size:
+            stitches = None
+        if (
+            stitches is not None
+            and "cloth_positions" in data
+            and components is not None
+        ):
+            rest = place_panels(rest, positions, components)
+        mesh = Mesh(
+            rest,
+            data["elements"] if "elements" in data else data["triangles"],
+            data.get("pinned"),
+            stitch_indices=stitches,
+            stitch_ratio=data.get("stitch_ratio") if stitches is not None else None,
+            stitch_stiffness=data.get("stitch_stiffness", 100.0),
+            component_id=components,
+        )
+        anchors = None
+        ids = data.get("cloth_vertex_ids")
+        if ids is not None and ids.size:
+            anchors = Attachments(
+                ids,
+                data["body_vertex_ids"],
+                data["barycentric"],
+                data["local_offset"],
+                data.get("attachment_stiffness", 100.0),
+            )
+    return mesh, positions, velocities, anchors
+
+
+def load_body(path):
+    with np.load(path, allow_pickle=False) as data:
+        return Body(
+            data["body_positions"] if "body_positions" in data else data["vertices"],
+            data["body_faces"] if "body_faces" in data else data["body_triangles"],
+            data.get("timestamps"),
+        )
+
+
+def attached_panels():
+    mesh = panels()
+    positions = mesh.rest[:, [2, 0, 1]] * [1, -1, 1]
+    ids = np.arange(5)
+    mesh.pinned[:] = False
+    triangle = np.array(
+        [[-0.5, -0.5, -0.003], [1, -0.5, -0.003], [-0.5, 1, -0.003]], "f"
+    )
+    times = np.linspace(0, 1, 31)
+    poses = np.tile(triangle, (len(times), 1, 1))
+    poses[:, :, 0] += 0.012 * np.sin(times[:, None] * 2 * np.pi)
+    body = Body(poses, [[0, 1, 2]], times)
+    uv = (positions[ids, :2] - triangle[0, :2]) / 1.5
+    bary = np.column_stack((1 - uv.sum(1), uv))
+    anchors = Attachments(
+        ids,
+        np.tile([0, 1, 2], (len(ids), 1)),
+        bary,
+        np.tile([0, 0, 0.003], (len(ids), 1)),
+    )
+    return mesh, positions, body, anchors

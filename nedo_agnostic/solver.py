@@ -29,6 +29,7 @@ class Solver:
         contact_radius=0.002,
         positions=None,
         body=None,
+        attachments=None,
     ):
         if (
             not np.isfinite([dt, damping, gravity, floor or 0]).all()
@@ -38,6 +39,8 @@ class Solver:
             raise ValueError("Invalid timestep, damping, gravity or floor")
         if not isinstance(iterations, int) or iterations < 1:
             raise ValueError("iterations must be positive")
+        if attachments is not None and body is None:
+            raise ValueError("Attachments require a body")
         if body is not None and backend != "webgpu":
             raise ValueError("Moving mesh contact requires WebGPU")
         if dat and backend != "webgpu":
@@ -105,9 +108,12 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 prepare += ["dat_predict", *project, "dat_accept_prediction"]
                 network = [*network[:-1], "dat_propose", *project, "dat_accept_update"]
             if body is not None:
-                self.pose_buffer = body.install(gpu, self.dt)
+                self.pose_buffer = body.install(gpu, self.dt, attachments)
                 prepare.append("body_query")
                 contacts.append("body_gradient")
+                if attachments is not None:
+                    prepare.append("attachment_targets")
+                    contacts.append("attachment_gradient")
             iterate = ["elasticity", "gradient"] + contacts + network
             self.commands = prepare + iterate * iterations + ["finish"]
         else:
@@ -138,7 +144,9 @@ const FLOOR_Y: f32 = {float(floor or 0)};
         for _ in range(count):
             if self.gpu:
                 if self.body is not None:
-                    self.body.upload_step(self.gpu, self.pose_buffer, self.step_index)
+                    self.body.upload_step(
+                        self.gpu, self.pose_buffer, self.step_index, self.dt
+                    )
                 self.gpu.run(self.commands)
             else:
                 self._cpu_step()
