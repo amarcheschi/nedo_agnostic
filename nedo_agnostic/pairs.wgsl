@@ -30,9 +30,16 @@ fn refit_tile(k: u32) {
     boxes[k] = box;
 }
 
-fn near_vertex(i: u32, ids: vec3u) -> bool {
-    for (var j = graph[i]; j < graph[i+1u]; j++) {
-        if (any(ids == vec3u(graph[j]))) { return true; }
+@group(0) @binding(12) var<storage, read> exclusions: array<u32>;
+
+fn excluded(row: u32, primitive: u32) -> bool {
+    var lo = exclusions[row];
+    var hi = exclusions[row+1u];
+    while (lo < hi) {
+        let mid = lo+(hi-lo)/2u;
+        let value = exclusions[mid];
+        if (value == primitive) { return true; }
+        if (value < primitive) { lo = mid+1u; } else { hi = mid; }
     }
     return false;
 }
@@ -64,10 +71,9 @@ fn query_pairs(id:vec3u) {
         for (var j=offset; j<min(offset+32u,limit); j++) {
             if (ee && j<=NF+id.x-N) { continue; }
             let rhs=prim[j];
-            if (!overlap(q,bounds(rhs)) || near_vertex(query.x,rhs.xyz)) { continue; }
+            if (!overlap(q,bounds(rhs)) || excluded(id.x,j)) { continue; }
             let x=nodes[query.x].x; let y=nodes[rhs.x].x; let z=nodes[rhs.y].x;
             if (ee) {
-                if (near_vertex(query.y,rhs.xyz)) { continue; }
                 process_pair(vec4u(query.xy,rhs.xy),edge_weights(x,nodes[query.y].x,y,z),true);
             } else {
                 process_pair(vec4u(query.x,rhs.xyz),triangle_weights(x,y,z,nodes[rhs.z].x),false);

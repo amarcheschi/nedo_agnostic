@@ -50,6 +50,14 @@ fn elasticity(@builtin(global_invocation_id) id: vec3u) {
     let z = nodes[e.ids.z].x; let t = nodes[e.ids.w].x;
     let mat = e.material;
     if (mat.w == 0.0) { bend(i,x,y,z,t,mat.x); return; }
+    if (mat.w == 1.0) {
+        // Vertex-to-edge stitch: E = k/2 |x - ((1-r)y + rz)|^2.
+        let force = mat.x * ((x-y) - mat.y*(z-y));
+        corners[i] = vec4f(force,0);
+        corners[i+1u] = vec4f((mat.y-1.0)*force,0);
+        corners[i+2u] = vec4f(-mat.y*force,0);
+        return;
+    }
     let f = mat3x3f(y-x,z-x,t-x)*e.dm;
     let normal = cross(f[0],f[1]);
     var stress: mat3x3f;

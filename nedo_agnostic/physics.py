@@ -57,6 +57,13 @@ def elastic(mesh, x):
     )
     if len(mesh.hinges):
         np.add.at(gradient, mesh.hinges, hinge_gradient(x[mesh.hinges], mesh.bend))
+    if len(mesh.stitch_indices):
+        i, j, k = mesh.stitch_indices.T
+        r = mesh.stitch_ratio[:, None]
+        force = mesh.stitch_stiffness * mesh.stitch_gaps(x)
+        np.add.at(gradient, i, force)
+        np.add.at(gradient, j, (r - 1) * force)
+        np.add.at(gradient, k, -r * force)
     return gradient
 
 

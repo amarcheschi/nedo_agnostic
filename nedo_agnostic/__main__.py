@@ -8,7 +8,7 @@ import wgpu
 from . import Mesh, Solver, beam, cloth
 from .body import Body, moving_platform
 from .gpu import device_for
-from .mesh import two_sheets
+from .mesh import panels, two_sheets
 from .network import DEFAULT
 
 
@@ -41,13 +41,14 @@ def main(argv=None):
             "two-sheets",
             "impact",
             "platform",
+            "panels",
         ],
         default="beam-mass-ratio",
     )
     scene.add_argument(
         "--mesh",
         type=Path,
-        help="NPZ containing rest (N,3), elements (M,3 or 4), optional pinned (N,) and positions/velocities (N,3)",
+        help="NPZ containing rest (N,3), elements (M,3 or 4), optional pinned (N,) and positions/velocities (N,3), optional stitch_indices (S,3), stitch_ratio (S,)",
     )
     parser.add_argument(
         "--weights",
@@ -120,15 +121,33 @@ def main(argv=None):
     positions = velocities = None
     if args.mesh:
         with np.load(args.mesh, allow_pickle=False) as data:
-            mesh = Mesh(data["rest"], data["elements"], data.get("pinned"))
-            positions = data.get("positions")
-            velocities = data.get("velocities")
+            mesh = Mesh(
+                data["rest"],
+                data["elements"] if "elements" in data else data["triangles"],
+                data.get("pinned"),
+                stitch_indices=data.get("stitch_indices"),
+                stitch_ratio=data.get("stitch_ratio"),
+                stitch_stiffness=data.get("stitch_stiffness", 100.0),
+                component_id=data.get("component_id"),
+            )
+            positions = (
+                data["positions"]
+                if "positions" in data
+                else data.get("cloth_positions")
+            )
+            velocities = (
+                data["velocities"]
+                if "velocities" in data
+                else data.get("cloth_velocities")
+            )
     elif is_beam:
         mesh = beam(args.scene == "beam-mass-ratio")
     elif args.scene == "impact":
         mesh = two_sheets(gap=0.004)
         velocities = np.zeros_like(mesh.rest)
         velocities[~mesh.pinned, 1] = -2.4
+    elif args.scene == "panels":
+        mesh = panels()
     elif args.scene == "two-sheets":
         mesh = two_sheets()
     else:
@@ -179,6 +198,12 @@ def main(argv=None):
     if args.scene == "impact":
         minimum = min(frame[~mesh.pinned, 1].min() for frame in frames)
         print(f"Lowest saved patch height above base: {minimum * 1000:.4f} mm")
+    if len(mesh.stitch_indices):
+        initial, final = (
+            np.linalg.norm(mesh.stitch_gaps(frame), axis=1).max() * 1000
+            for frame in (frames[0], frames[-1])
+        )
+        print(f"Maximum stitch gap: {initial:.4f} -> {final:.4f} mm")
     if reference:
         print(f"Maximum vertex error vs CPU: {max_error:.6g} m")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -188,9 +213,10 @@ def main(argv=None):
         path,
         positions=frames,
         faces=surface(mesh),
-        component_id=(~mesh.pinned).astype(int)
-        if layers
-        else np.zeros(len(mesh.rest), int),
+        component_id=(~mesh.pinned).astype(int) if layers else mesh.component_id,
+        stitch_indices=mesh.stitch_indices,
+        stitch_ratio=mesh.stitch_ratio,
+        stitch_stiffness=mesh.stitch_stiffness,
         body_positions=[body.pose(step) for step in steps]
         if body
         else np.empty((len(frames), 0, 3), "f"),

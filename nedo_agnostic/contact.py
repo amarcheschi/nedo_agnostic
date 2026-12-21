@@ -1,8 +1,10 @@
 """Discrete cloth contact based on zhojyu/nedo@7fdfb8c energy/contact.py and kernels.py."""
 
-import itertools
+from collections import defaultdict
+from itertools import combinations
 
 import numpy as np
+from scipy import sparse
 
 from .gpu import shader
 from .physics import dot
@@ -60,6 +62,48 @@ def _ordered(rest, ids):
     return ids[split(np.arange(len(ids)))]
 
 
+def _exclusions(mesh, faces, edges):
+    # Adapted from zhojyu/nedo collision/topology.py. Only collision detection
+    # treats stitched endpoints as welded, not the mass or neural graph.
+    n = len(mesh.rest)
+    ratio = mesh.stitch_ratio
+    end = (ratio == 0) | (ratio == 1)
+    i, j, k = mesh.stitch_indices[end].T
+    partners = np.where(ratio[end] == 0, j, k)
+    links = sparse.csr_matrix((np.ones(len(i), bool), (i, partners)), shape=(n, n))
+    _, groups = sparse.csgraph.connected_components(links, directed=False)
+    inserted = defaultdict(set)
+    for i, j, k in groups[mesh.stitch_indices[~end]]:
+        inserted[min(j, k), max(j, k)].add(i)
+
+    def incidence(items):
+        values = groups[items]
+        row = np.repeat(np.arange(len(items)), items.shape[1])
+        col = values.ravel()
+        if inserted:
+            rows = []
+            extra = []
+            for index, vertices in enumerate(values):
+                for a, b in combinations(vertices, 2):
+                    for v in inserted.get((min(a, b), max(a, b)), ()):
+                        rows.append(index)
+                        extra.append(v)
+            if extra:
+                row = np.concatenate((row, rows))
+                col = np.concatenate((col, extra))
+        return sparse.csr_matrix(
+            (np.ones(len(row), bool), (row, col)), shape=(len(items), n)
+        )
+
+    ev = incidence(edges)
+    near = ev.T @ ev
+    vt = (near[groups] @ incidence(faces).T).tocsr()
+    ee = (ev @ near @ ev.T).tocsr()
+    vt.sort_indices()
+    ee.sort_indices()
+    return vt, ee
+
+
 class Contacts:
     def __init__(self, mesh, radius):
         if mesh.solid:
@@ -70,8 +114,7 @@ class Contacts:
         self.faces = _ordered(mesh.rest, mesh.elements)
         edges = self.faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
         self.edges = _ordered(mesh.rest, np.unique(np.sort(edges, axis=1), axis=0))
-        rows, idx = mesh.graph
-        self.near = [set(idx[a:b]) for a, b in itertools.pairwise(rows)]
+        self.vt, self.ee = _exclusions(mesh, self.faces, self.edges)
 
     def candidates(self, x, ee):
         lhs = self.edges if ee else np.arange(len(x))[:, None]
@@ -88,11 +131,11 @@ class Contacts:
             i += start
             if ee:
                 i, j = i[i < j], j[i < j]
-            keep = [
-                all(self.near[v].isdisjoint(rhs[b]) for v in lhs[a])
-                for a, b in zip(i, j)
-            ]
-            if any(keep):
+            if not len(i):
+                continue
+            filtered = self.ee if ee else self.vt
+            keep = ~np.asarray(filtered[i, j]).ravel()
+            if keep.any():
                 yield np.hstack([lhs[i[keep]], rhs[j[keep]]])
 
     def gradient(self, x, start, dt):
@@ -118,14 +161,23 @@ class Contacts:
         return out
 
     def install(self, gpu, dt, dat=False):
-        nf, ne, n = len(self.faces), len(self.edges), len(self.near)
+        nf, ne, n = len(self.faces), len(self.edges), self.vt.shape[0]
         ft = (nf + 31) // 32
         tiles = ft + (ne + 31) // 32
         primitives = np.zeros((nf + ne, 4), "u4")
         primitives[:nf, :3] = self.faces
         primitives[nf:, :3] = self.edges[:, [0, 1, 1]]
+        rows = np.r_[self.vt.indptr, self.ee.indptr[1:] + self.vt.nnz]
+        exclusions = np.r_[
+            rows + len(rows), self.vt.indices, self.ee.indices + nf
+        ].astype("u4")
         gpu.buffers.extend(
-            [gpu.upload(primitives), gpu.scratch(tiles * 32), gpu.scratch(n * 12)]
+            [
+                gpu.upload(primitives),
+                gpu.scratch(tiles * 32),
+                gpu.scratch(n * 12),
+                gpu.upload(exclusions),
+            ]
         )
         constants = f"""
 const NF = {nf}u;
@@ -136,7 +188,7 @@ const DT: f32 = {dt};
 """
         commands = {
             "refit": ((max(tiles, n) + 63) // 64, [0, 9, 10, 11]),
-            "contacts": ((n + ne + 63) // 64, [0, 3, 9, 10, 11]),
+            "contacts": ((n + ne + 63) // 64, [0, 9, 10, 11, 12]),
             "apply_contact": (gpu.groups, [0, 11]),
         }
         source = gpu.source + constants + shader("geometry") + shader("pairs")

@@ -23,6 +23,10 @@ class Mesh:
         stretch=10.0,
         area=20.0,
         bending=0.001,
+        stitch_indices=None,
+        stitch_ratio=None,
+        stitch_stiffness=100.0,
+        component_id=None,
     ):
         r = self.rest = np.array(rest, "f")
         e = np.asarray(elements)
@@ -45,6 +49,15 @@ class Mesh:
             raise ValueError("Expected one pin flag per vertex")
         self.graph = adjacency(len(r), e)
         self.solid = e.shape[1] == 4
+        self.component_id = (
+            np.zeros(len(r), int) if component_id is None else np.asarray(component_id)
+        )
+        if (
+            self.component_id.shape != (len(r),)
+            or self.component_id.dtype.kind not in "iu"
+        ):
+            raise ValueError("Expected one integer component_id per vertex")
+        self._set_stitches(stitch_indices, stitch_ratio, stitch_stiffness)
         if density is None:
             density = 1000 if self.solid else 0.2
         edges = r[e[:, 1:]] - r[e[:, :1]]
@@ -81,22 +94,62 @@ class Mesh:
         h = self.hinges
         self.bend = bending * np.linalg.norm(r[h[:, 3]] - r[h[:, 2]], axis=1)
 
+    def _set_stitches(self, indices, ratios, stiffness):
+        if indices is None and ratios is None:
+            indices, ratios = np.empty((0, 3), "i4"), np.empty(0, "f")
+        ids = np.asarray(indices)
+        ratio = np.asarray(ratios, "f")
+        if (
+            ids.ndim != 2
+            or ids.shape[1] != 3
+            or ids.dtype.kind not in "iu"
+            or np.any(ids < 0)
+            or np.any(ids >= len(self.rest))
+            or (self.solid and ids.size)
+        ):
+            raise ValueError("Expected valid cloth stitch_indices (S,3)")
+        if (
+            ratio.shape != (len(ids),)
+            or not np.isfinite(ratio).all()
+            or np.any((ratio < 0) | (ratio > 1))
+        ):
+            raise ValueError("Expected one stitch_ratio in [0,1] per stitch")
+        if (
+            np.ndim(stiffness) != 0
+            or not np.isfinite(stiffness)
+            or not 0 < stiffness <= np.finfo("f").max
+        ):
+            raise ValueError("Expected a positive finite stitch_stiffness")
+        self.stitch_indices = ids.astype("i4")
+        self.stitch_ratio = ratio
+        self.stitch_stiffness = float(stiffness)
+
+    def stitch_gaps(self, x):
+        i, j, k = self.stitch_indices.T
+        return (x[i] - x[j]) - self.stitch_ratio[:, None] * (x[k] - x[j])
+
     def pack(self):
         # Element record: four indices, three padded inverse columns, material.
         n = len(self.elements)
-        data = np.zeros((n + len(self.hinges), 5, 4), "f")
+        seam = n + len(self.hinges)
+        data = np.zeros((seam + len(self.stitch_indices), 5, 4), "f")
         ids = data[:, 0].view("u4")
         ids[:n, : self.elements.shape[1]] = self.elements
-        ids[n:] = self.hinges
+        ids[n:seam] = self.hinges
+        ids[seam:, :3] = self.stitch_indices
         dim = self.inv.shape[1]
         data[:n, 1 : 1 + dim, :dim] = self.inv.transpose(0, 2, 1)
         data[:n, 4] = np.stack([self.size, self.mu, self.bulk, np.full(n, dim)], axis=1)
-        data[n:, 4, 0] = self.bend
+        data[n:seam, 4, 0] = self.bend
+        data[seam:, 4, 0] = self.stitch_stiffness
+        data[seam:, 4, 1] = self.stitch_ratio
+        data[seam:, 4, 3] = 1
         # Each corner writes its own gradient. Gather by incidence instead of
         # using nonportable floating point atomics.
         corners = np.arange(len(data) * 4)
         if not self.solid:
-            corners = corners[(corners >= n * 4) | (corners % 4 != 3)]
+            hinge = (corners >= n * 4) & (corners < seam * 4)
+            corners = corners[hinge | (corners % 4 != 3)]
         vert = ids.ravel()[corners]
         rows = np.r_[0, np.bincount(vert).cumsum()] + len(self.rest) + 1
         return data, np.r_[rows, corners[np.argsort(vert, kind="stable")]].astype("u4")
@@ -158,4 +211,21 @@ def two_sheets(gap=0.0018):
         np.vstack([base.rest, patch.rest + np.array([0.047, gap, 0.053], "f")]),
         np.vstack([base.elements, patch.elements + len(base.rest)]),
         np.arange(len(base.rest) + len(patch.rest)) < len(base.rest),
+    )
+
+
+def panels():
+    """Join a fine panel to a coarser one, including mid-edge stitches."""
+    left, right = cloth(5), cloth(3)
+    n = len(left.rest)
+    rest = np.vstack((left.rest, right.rest * 2 + np.array([0.166, 0, 0], "f")))
+    faces = np.vstack((left.elements, n + right.elements))
+    ids = [[20 + i, n + min(i // 2, 1), n + min(i // 2, 1) + 1] for i in range(5)]
+    return Mesh(
+        rest,
+        faces,
+        np.isin(np.arange(len(rest)), [0, 4]),
+        stitch_indices=ids,
+        stitch_ratio=[0, 0.5, 0, 0.5, 1],
+        component_id=(np.arange(len(rest)) >= n).astype(int),
     )
