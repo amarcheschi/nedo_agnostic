@@ -1,0 +1,118 @@
+"""Adaptive time stepping adapted from zhojyu/nedo@7fdfb8c (Apache-2.0)."""
+
+import math
+
+import numpy as np
+
+from .gpu import Compute, device_for, shader
+from .network import DEFAULT, Reference, load_weights
+from .physics import elastic, floor_gradient
+
+
+class Solver:
+    def __init__(
+        self,
+        mesh,
+        *,
+        backend="webgpu",
+        device=None,
+        weights=DEFAULT,
+        dt=1 / 300,
+        damping=0.0,
+        gravity=9.81,
+        iterations=15,
+        floor=None,
+        positions=None,
+    ):
+        if (
+            not np.isfinite([dt, damping, gravity, floor or 0]).all()
+            or dt <= 0
+            or min(damping, gravity) < 0
+        ):
+            raise ValueError("Invalid timestep, damping, gravity or floor")
+        if not isinstance(iterations, int) or iterations < 1:
+            raise ValueError("iterations must be positive")
+        self.mesh = mesh
+        self.dt = float(dt)
+        self.damped_dt = dt * math.exp(-damping * dt)
+        self.iterations = iterations
+        self.gravity = float(gravity)
+        self.floor = floor
+        weights = load_weights(weights)
+        x = np.array(mesh.rest if positions is None else positions, "f")
+        if x.shape != mesh.rest.shape or not np.isfinite(x).all():
+            raise ValueError("Invalid initial positions")
+        self.gpu = None
+        if backend == "cpu":
+            self.net = Reference(weights, mesh.graph, mesh.pinned)
+            self.x = x
+            self.v = self.prev_v = np.zeros_like(x)
+        elif backend == "webgpu":
+            gpu = self.gpu = Compute(
+                device or device_for(), weights, mesh.graph, mesh.pinned, x, mesh.mass
+            )
+            elements, incidence = mesh.pack()
+            gpu.buffers.extend(
+                [
+                    gpu.upload(elements),
+                    gpu.upload(incidence),
+                    gpu.scratch(len(elements) * 64),
+                ]
+            )
+            constants = f"""
+const DT: f32 = {self.dt};
+const DAMPED_DT: f32 = {self.damped_dt};
+const GRAVITY: f32 = {self.gravity};
+const FLOOR_ON = {str(floor is not None).lower()};
+const FLOOR_Y: f32 = {float(floor or 0)};
+"""
+            gpu.add(
+                gpu.source + constants + shader("physics"),
+                {
+                    "predict": (gpu.groups, [0]),
+                    "elasticity": ((len(elements) + 63) // 64, [0, 6, 8]),
+                    "gradient": (gpu.groups, [0, 7, 8]),
+                    "finish": (gpu.groups, [0]),
+                },
+            )
+            self.commands = (
+                ["predict"]
+                + (["elasticity", "gradient"] + gpu.network) * iterations
+                + ["finish"]
+            )
+        else:
+            raise ValueError("Expected webgpu or cpu")
+
+    def _cpu_step(self):
+        inertial = self.x + self.damped_dt * self.v
+        x = inertial.copy()
+        x[:, 1] -= np.clip(
+            (self.prev_v[:, 1] - self.v[:, 1]) * self.dt, 0, self.gravity * self.dt**2
+        )
+        mass = self.mesh.mass[:, None]
+        for _ in range(self.iterations):
+            g = mass * (x - inertial) / (self.dt**2)
+            g[:, 1] += self.gravity * self.mesh.mass
+            if self.floor is not None:
+                g += floor_gradient(x, self.x, self.floor, self.dt)
+            x = self.net.apply(x, g + elastic(self.mesh, x))
+        self.prev_v, self.v = self.v, (x - self.x) / self.dt
+        self.x = x
+
+    def step(self, count=1):
+        """Advance without downloading state. Call positions() when a frame is needed."""
+        if not isinstance(count, int) or count < 1:
+            raise ValueError("count must be positive")
+        for _ in range(count):
+            if self.gpu:
+                self.gpu.run(self.commands)
+            else:
+                self._cpu_step()
+
+    def positions(self):
+        x = self.gpu.read()[:, 0, :3] if self.gpu else self.x
+        if not np.isfinite(x).all():
+            raise FloatingPointError(
+                "Non-finite simulation; check material parameters and timestep"
+            )
+        return x.copy()
