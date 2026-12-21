@@ -107,6 +107,8 @@ def cloth_sphere(plan):
         raise ValueError(
             "Expected resolution >= 2, layers >= 1 and sphere_subdivisions in [0,6]"
         )
+    if n * n * layers > 65535:
+        raise ValueError("Sphere cloth exceeds the 65535-vertex WebGPU dispatch limit")
     positive = (
         "side",
         "sphere_radius",

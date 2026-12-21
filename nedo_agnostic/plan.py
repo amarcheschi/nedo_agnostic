@@ -106,6 +106,12 @@ def configure(args):
         args.scene = "sphere"
     elif args.config:
         args.scene_dir = args.config.parent / plan["sequence"]
+    for key in ("resolution", "layers"):
+        value = getattr(args, key)
+        if value is not None:
+            if args.scene != "sphere":
+                raise ValueError(f"--{key} requires a sphere scene")
+            plan["scene"][key] = value
     if args.config or args.scene == "sphere":
         args.dt = args.dt if args.dt is not None else p.get("dt", 1 / 300)
         if not math.isfinite(args.dt) or args.dt <= 0:

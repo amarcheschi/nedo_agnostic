@@ -176,8 +176,9 @@ class Contacts:
 
     def install(self, gpu, dt, dat=False):
         nf, ne, n = len(self.faces), len(self.edges), self.vt.shape[0]
-        ft = (nf + 31) // 32
-        tiles = ft + (ne + 31) // 32
+        # One 64-lane workgroup refits 256 primitives and their parent boxes.
+        count = nf + ne
+        boxes = sum((count + size - 1) // size for size in (1, 4, 32, 256))
         primitives = np.zeros((nf + ne, 4), "u4")
         primitives[:nf, :3] = self.faces
         primitives[nf:, :3] = self.edges[:, [0, 1, 1]]
@@ -188,7 +189,7 @@ class Contacts:
         gpu.buffers.extend(
             [
                 gpu.upload(primitives),
-                gpu.scratch(tiles * 32),
+                gpu.scratch(boxes * 32),
                 gpu.scratch(n * 12),
                 gpu.upload(exclusions),
             ]
@@ -196,12 +197,11 @@ class Contacts:
         constants = f"""
 const NF = {nf}u;
 const NE = {ne}u;
-const FT = {ft}u;
 const RADIUS: f32 = {self.radius};
 const DT: f32 = {dt};
 """
         commands = {
-            "refit": ((max(tiles, n) + 63) // 64, [0, 9, 10, 11]),
+            "refit": (max(gpu.groups, (count + 255) // 256), [0, 9, 10, 11]),
             "contacts": ((n + ne + 63) // 64, [0, 9, 10, 11, 12]),
             "apply_contact": (gpu.groups, [0, 11]),
         }

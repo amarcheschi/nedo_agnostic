@@ -17,17 +17,44 @@ fn overlap(q: Bounds, box: Bounds) -> bool {
     return all(q.hi + RADIUS >= box.lo) && all(q.lo - RADIUS <= box.hi);
 }
 
-// 32 spatially grouped primitives per box; refit to the current iterate.
+// Each level follows its children in the same storage buffer. The face/edge
+// boundary may bisect a box; the query's primitive range still separates them.
+const LEVEL4 = NF + NE;
+const LEVEL32 = LEVEL4 + (LEVEL4+3u)/4u;
+const LEVEL256 = LEVEL32 + (LEVEL4+31u)/32u;
+var<workgroup> leaves: array<Bounds,64>;
+var<workgroup> branches: array<Bounds,8>;
+
+fn merge_bounds(a: Bounds, b: Bounds) -> Bounds {
+    return Bounds(min(a.lo,b.lo),max(a.hi,b.hi));
+}
+
 fn refit_tile(k: u32) {
-    if (k >= arrayLength(&boxes)) { return; }
-    let first = select(k*32u, NF+(k-FT)*32u, k>=FT);
-    let end = min(first+32u,select(NF,NF+NE,k>=FT));
-    var box = bounds(prim[first]);
-    for (var i = first+1u; i < end; i++) {
-        let bb = bounds(prim[i]);
-        box.lo = min(box.lo,bb.lo); box.hi = max(box.hi,bb.hi);
+    let lane = k % 64u;
+    let first = k*4u;
+    let empty = Bounds(vec3f(1e38),vec3f(-1e38));
+    var box = empty;
+    for (var j=first; j<min(first+4u,LEVEL4); j++) {
+        let bb = bounds(prim[j]);
+        boxes[j] = bb;
+        box = merge_bounds(box,bb);
     }
-    boxes[k] = box;
+    if (first<LEVEL4) { boxes[LEVEL4+k] = box; }
+    leaves[lane] = box;
+    workgroupBarrier();
+    if (lane<8u) {
+        var branch = empty;
+        for (var i=0u; i<8u; i++) { branch = merge_bounds(branch,leaves[lane*8u+i]); }
+        branches[lane] = branch;
+        let idx = (k/64u)*8u+lane;
+        if (idx*32u<LEVEL4) { boxes[LEVEL32+idx] = branch; }
+    }
+    workgroupBarrier();
+    if (lane==0u && first<LEVEL4) {
+        var root = empty;
+        for (var i=0u; i<8u; i++) { root = merge_bounds(root,branches[i]); }
+        boxes[LEVEL256+k/64u] = root;
+    }
 }
 
 @group(0) @binding(12) var<storage, read> exclusions: array<u32>;
@@ -59,24 +86,31 @@ fn query_pairs(id:vec3u) {
     if (id.x>=N+NE) { return; }
     let ee=id.x>=N;
     var query=vec4u(id.x);
-    var first=0u; var end=FT; var base=0u; var limit=NF;
+    var first=0u; var limit=NF;
     if (ee) {
-        query=prim[NF+id.x-N];
-        first=FT+(id.x-N)/32u; end=arrayLength(&boxes); base=NF; limit=NF+NE;
+        first=NF+id.x-N+1u;
+        query=prim[first-1u];
+        limit=NF+NE;
     }
     let q=bounds(query);
-    for (var k=first; k<end; k++) {
-        if (!overlap(q,boxes[k])) { continue; }
-        let offset=base+32u*select(k,k-FT,ee);
-        for (var j=offset; j<min(offset+32u,limit); j++) {
-            if (ee && j<=NF+id.x-N) { continue; }
-            let rhs=prim[j];
-            if (!overlap(q,bounds(rhs)) || excluded(id.x,j)) { continue; }
-            let x=nodes[query.x].x; let y=nodes[rhs.x].x; let z=nodes[rhs.y].x;
-            if (ee) {
-                process_pair(vec4u(query.xy,rhs.xy),edge_weights(x,nodes[query.y].x,y,z),true);
-            } else {
-                process_pair(vec4u(query.x,rhs.xyz),triangle_weights(x,y,z,nodes[rhs.z].x),false);
+    for (var root=first/256u; root*256u<limit; root++) {
+        if (!overlap(q,boxes[LEVEL256+root])) { continue; }
+        let stop=min(limit,(root+1u)*256u);
+        for (var branch=max(root*8u,first/32u); branch*32u<stop; branch++) {
+            if (!overlap(q,boxes[LEVEL32+branch])) { continue; }
+            let end=min(stop,(branch+1u)*32u);
+            for (var leaf=max(branch*8u,first/4u); leaf*4u<end; leaf++) {
+                if (!overlap(q,boxes[LEVEL4+leaf])) { continue; }
+                for (var j=max(leaf*4u,first); j<min(end,leaf*4u+4u); j++) {
+                    if (!overlap(q,boxes[j]) || excluded(id.x,j)) { continue; }
+                    let rhs=prim[j];
+                    let x=nodes[query.x].x; let y=nodes[rhs.x].x; let z=nodes[rhs.y].x;
+                    if (ee) {
+                        process_pair(vec4u(query.xy,rhs.xy),edge_weights(x,nodes[query.y].x,y,z),true);
+                    } else {
+                        process_pair(vec4u(query.x,rhs.xyz),triangle_weights(x,y,z,nodes[rhs.z].x),false);
+                    }
+                }
             }
         }
     }

@@ -89,6 +89,31 @@ class TestSphere(unittest.TestCase):
                     data["positions"][0, :, 1].mean(),
                 )
 
+    def test_scale_and_timing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main(
+                [
+                    "--scene",
+                    "sphere",
+                    "--layers",
+                    "3",
+                    "--resolution",
+                    "6",
+                    "--steps",
+                    "2",
+                    "--iterations",
+                    "1",
+                    "--output",
+                    directory,
+                ]
+            )
+            with np.load(Path(directory) / "rollout.npz") as data:
+                self.assertEqual(data["positions"].shape, (2, 108, 3))
+                info = json.loads(data["metadata_json"].item())
+                self.assertGreater(info["simulation_seconds"], 0.0)
+                self.assertGreater(info["solver_buffer_bytes"], 0)
+                self.assertEqual(info["scene_parameters"]["layers"], 3)
+
     def test_invalid_geometry(self):
         for key, value in [
             ("rotation_seconds", 0),

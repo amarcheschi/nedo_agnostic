@@ -31,6 +31,18 @@ class TestContacts(unittest.TestCase):
         np.testing.assert_allclose(actual.sum(0), 0, atol=1e-5)
         return actual
 
+    def test_multi_group_contact(self):
+        # 324 faces and 522 edges span multiple roots and a mixed face/edge block.
+        base = cloth(10)
+        count = len(base.rest)
+        shifted = base.rest + np.array([0.008, 0.0018, 0.013], "f")
+        m = Mesh(
+            np.vstack((base.rest, shifted)),
+            np.vstack((base.elements, base.elements + count)),
+        )
+        force = self.check_gradient(m)
+        self.assertGreater(force[count:, 1].max() - force[count:, 1].min(), 0.001)
+
     def test_vertex_triangle_and_friction(self):
         m = Mesh(
             [

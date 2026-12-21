@@ -1,5 +1,6 @@
 import argparse
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -83,6 +84,12 @@ def main(argv=None):
         "--stride",
         type=int,
         help="Physics steps per saved frame (always includes the final step)",
+    )
+    parser.add_argument(
+        "--resolution", type=int, help="Sphere cloth vertices per side (at least 2)"
+    )
+    parser.add_argument(
+        "--layers", type=int, help="Number of cloth layers for sphere scenes"
     )
     parser.add_argument("--iterations", type=int)
     parser.add_argument(
@@ -263,13 +270,23 @@ def main(argv=None):
     print(f"{backend}: {len(mesh.rest)} vertices, {args.steps} steps", flush=True)
     frames = [solver.positions()]
     steps = np.append(np.arange(0, args.steps, args.stride), args.steps)
+    elapsed = 0.0
     for count in np.diff(steps):
+        started = time.perf_counter()
         solver.step(int(count))
         frames.append(solver.positions())
+        # Frame download synchronizes submitted work; exclude optional CPU comparisons.
+        elapsed += time.perf_counter() - started
         if reference:
             reference.step(int(count))
             delta = frames[-1].astype("d") - reference.positions()
             max_error = max(max_error, float(np.linalg.norm(delta, axis=1).max()))
+    buffer_bytes = sum(b.size for b in solver.gpu.buffers) if solver.gpu else 0
+    print(
+        f"Simulation: {elapsed:.3f} s, {args.steps / elapsed:.2f} steps/s, {elapsed * 1000 / args.steps:.3f} ms/step"
+    )
+    if solver.gpu:
+        print(f"WebGPU solver buffers: {buffer_bytes / 2**20:.2f} MiB")
     if args.scene == "impact":
         minimum = min(frame[~mesh.pinned, 1].min() for frame in frames)
         print(f"Lowest saved patch height above base: {minimum * 1000:.4f} mm")
@@ -321,6 +338,9 @@ def main(argv=None):
         metadata_json=json.dumps(
             {
                 "backend": backend,
+                "simulation_seconds": elapsed,
+                "solver_buffer_bytes": buffer_bytes,
+                "scene_parameters": plan.get("scene"),
                 "iterations": args.iterations,
                 "dat": args.dat,
                 "contact_settings": vars(settings),
