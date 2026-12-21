@@ -8,6 +8,7 @@ from .contact import Contacts
 from .gpu import Compute, device_for, shader
 from .network import DEFAULT, Reference, load_weights
 from .physics import elastic, floor_gradient
+from .plan import DEFAULT_SETTINGS
 
 
 class Solver:
@@ -27,6 +28,7 @@ class Solver:
         dat=False,
         velocities=None,
         contact_radius=0.002,
+        settings=DEFAULT_SETTINGS,
         positions=None,
         body=None,
         attachments=None,
@@ -54,7 +56,7 @@ class Solver:
         self.gravity = float(gravity)
         self.floor = floor
         self.contacts = (
-            Contacts(mesh, contact_radius) if self_collision or dat else None
+            Contacts(mesh, contact_radius, settings) if self_collision or dat else None
         )
         weights = load_weights(weights)
         x = np.array(mesh.rest if positions is None else positions, "f")
@@ -108,7 +110,7 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 prepare += ["dat_predict", *project, "dat_accept_prediction"]
                 network = [*network[:-1], "dat_propose", *project, "dat_accept_update"]
             if body is not None:
-                self.pose_buffer = body.install(gpu, self.dt, attachments)
+                self.pose_buffer = body.install(gpu, self.dt, attachments, settings)
                 prepare.append("body_query")
                 contacts.append("body_gradient")
                 if attachments is not None:

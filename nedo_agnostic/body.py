@@ -3,6 +3,7 @@
 import numpy as np
 
 from .gpu import shader
+from .plan import DEFAULT_SETTINGS
 
 
 class Body:
@@ -86,7 +87,7 @@ class Body:
             packed[i, 8:11].view("u4")[:] = skip, start, count
         return packed, np.pad(self.faces[ordered], ((0, 0), (0, 1)))
 
-    def install(self, gpu, dt, attachments=None):
+    def install(self, gpu, dt, attachments=None, settings=DEFAULT_SETTINGS):
         bounds, faces = self.hierarchy()
         offset = len(gpu.buffers)
         pose = gpu.upload(np.zeros((self.positions.shape[1], 2, 4), "f"))
@@ -107,7 +108,7 @@ class Body:
             .replace("BIND_POSE", str(offset + 2))
             .replace("BIND_PLANES", str(offset + 3))
         )
-        source = gpu.source + constants + shader("geometry") + code
+        source = gpu.source + settings.constants + constants + shader("geometry") + code
         gpu.add(
             source,
             {

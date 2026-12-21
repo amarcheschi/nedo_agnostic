@@ -8,6 +8,7 @@ from scipy import sparse
 
 from .gpu import shader
 from .physics import dot
+from .plan import DEFAULT_SETTINGS
 
 
 def _fraction(num, den):
@@ -62,7 +63,7 @@ def _ordered(rest, ids):
     return ids[split(np.arange(len(ids)))]
 
 
-def _exclusions(mesh, faces, edges):
+def _exclusions(mesh, faces, edges, rings):
     # Adapted from zhojyu/nedo collision/topology.py. Only collision detection
     # treats stitched endpoints as welded, not the mass or neural graph.
     n = len(mesh.rest)
@@ -96,7 +97,11 @@ def _exclusions(mesh, faces, edges):
         )
 
     ev = incidence(edges)
-    near = ev.T @ ev
+    near = sparse.eye(n, dtype=bool, format="csr")
+    if rings > 1:
+        adjacent = ev.T @ ev
+        for _ in range(rings - 1):
+            near = near @ adjacent
     vt = (near[groups] @ incidence(faces).T).tocsr()
     ee = (ev @ near @ ev.T).tocsr()
     vt.sort_indices()
@@ -105,7 +110,8 @@ def _exclusions(mesh, faces, edges):
 
 
 class Contacts:
-    def __init__(self, mesh, radius):
+    def __init__(self, mesh, radius, settings=DEFAULT_SETTINGS):
+        self.settings = settings
         if mesh.solid:
             raise ValueError("Self-collision requires a triangle cloth mesh")
         if not np.isfinite(radius) or radius <= 0:
@@ -114,7 +120,7 @@ class Contacts:
         self.faces = _ordered(mesh.rest, mesh.elements)
         edges = self.faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
         self.edges = _ordered(mesh.rest, np.unique(np.sort(edges, axis=1), axis=0))
-        self.vt, self.ee = _exclusions(mesh, self.faces, self.edges)
+        self.vt, self.ee = _exclusions(mesh, self.faces, self.edges, settings.rings)
 
     def candidates(self, x, ee):
         lhs = self.edges if ee else np.arange(len(x))[:, None]
@@ -147,14 +153,22 @@ class Contacts:
                 sep = (w * (p - p[:, :1])).sum(1)
                 length = np.sqrt(dot(sep, sep))
                 normal = sep / np.maximum(length, 1e-20)
-                load = 1000 * np.maximum(self.radius - length, 0) ** 2 / self.radius
+                load = (
+                    self.settings.cloth_stiffness
+                    * np.maximum(self.radius - length, 0) ** 2
+                    / self.radius
+                )
                 load[length <= 1e-10] = 0
                 relative = (w * (p - start[ids])).sum(1)
                 slip = relative - dot(relative, normal) * normal
                 distance = np.sqrt(dot(slip, slip))
-                ratio = np.minimum(distance / (0.01 * dt), 1)
+                ratio = np.minimum(distance / (self.settings.friction_eps * dt), 1)
                 g = load * (
-                    0.6 * ratio * (2 - ratio) * slip / np.maximum(distance, 1e-20)
+                    self.settings.cloth_friction
+                    * ratio
+                    * (2 - ratio)
+                    * slip
+                    / np.maximum(distance, 1e-20)
                     - normal
                 )
                 np.add.at(out, ids, w * g[:, None])
@@ -191,7 +205,13 @@ const DT: f32 = {dt};
             "contacts": ((n + ne + 63) // 64, [0, 9, 10, 11, 12]),
             "apply_contact": (gpu.groups, [0, 11]),
         }
-        source = gpu.source + constants + shader("geometry") + shader("pairs")
+        source = (
+            gpu.source
+            + self.settings.constants
+            + constants
+            + shader("geometry")
+            + shader("pairs")
+        )
         gpu.add(source + shader("contact"), commands)
         if dat:
             gpu.add(

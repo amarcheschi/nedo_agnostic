@@ -29,7 +29,21 @@ def place_panels(rest, positions, components):
     return result
 
 
-def load_garment(path):
+def load_garment(path, plan=None):
+    plan = plan or {}
+    material = plan.get("material", {})
+    fabric = {
+        name: float(material[key])
+        for key, name in [
+            ("density", "density"),
+            ("tri_ke", "stretch"),
+            ("tri_ka", "area"),
+            ("edge_ke", "bending"),
+        ]
+        if key in material
+    }
+    if any(not np.isfinite(v) or v < 0 for v in fabric.values()):
+        raise ValueError("Invalid garment material")
     with np.load(path, allow_pickle=False) as data:
         positions = (
             data["positions"] if "positions" in data else data.get("cloth_positions")
@@ -54,27 +68,40 @@ def load_garment(path):
             data.get("pinned"),
             stitch_indices=stitches,
             stitch_ratio=data.get("stitch_ratio") if stitches is not None else None,
-            stitch_stiffness=data.get("stitch_stiffness", 100.0),
+            stitch_stiffness=plan.get(
+                "stitch_stiffness", data.get("stitch_stiffness", 100.0)
+            ),
+            **fabric,
             component_id=components,
         )
         anchors = None
         ids = data.get("cloth_vertex_ids")
-        if ids is not None and ids.size:
+        if (
+            ids is not None
+            and ids.size
+            and plan.get("attachment_stiffness", 0 if plan else 100) != 0
+        ):
             anchors = Attachments(
                 ids,
                 data["body_vertex_ids"],
                 data["barycentric"],
                 data["local_offset"],
-                data.get("attachment_stiffness", 100.0),
+                plan.get(
+                    "attachment_stiffness", data.get("attachment_stiffness", 100.0)
+                ),
             )
     return mesh, positions, velocities, anchors
 
 
-def load_body(path):
+def load_body(path, exclude_hands=False):
     with np.load(path, allow_pickle=False) as data:
         return Body(
             data["body_positions"] if "body_positions" in data else data["vertices"],
-            data["body_faces"] if "body_faces" in data else data["body_triangles"],
+            data["body_triangles_without_hands"]
+            if exclude_hands
+            else data["body_faces"]
+            if "body_faces" in data
+            else data["body_triangles"],
             data.get("timestamps"),
         )
 

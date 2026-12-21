@@ -33,10 +33,10 @@ fn process_pair(ids:vec4u, coeff:vec4f, ee:bool) {
     if (dist>=RADIUS || dist<=1e-10) { return; }
     let normal=sep/dist;
     let depth=RADIUS-dist;
-    let load=1000.0*depth*depth/RADIUS;
+    let load=CLOTH_STIFFNESS*depth*depth/RADIUS;
     let slip=relative-dot(relative,normal)*normal;
-    let ratio=min(length(slip)/(0.01*DT),1.0);
-    let g=load*(0.6*ratio*(2.0-ratio)*slip/max(length(slip),1e-20)-normal);
+    let ratio=min(length(slip)/(FRICTION_EPS*DT),1.0);
+    let g=load*(CLOTH_FRICTION*ratio*(2.0-ratio)*slip/max(length(slip),1e-20)-normal);
     add_vertex(ids.x, coeff.x*g);
     add_vertex(ids.y, coeff.y*g);
     add_vertex(ids.z, coeff.z*g);

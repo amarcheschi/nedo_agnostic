@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeDO · Rollout inspector</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100dvh;display:flex;flex-direction:column;background:#11171d;color:#edf3f6;font:14px system-ui,sans-serif;accent-color:#6eead0}
+header,footer,section{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:14px 3%;background:#182128}header{border-bottom:1px solid #364149}b{letter-spacing:-1px;font-size:22px}span{color:#a8bcc8}label{cursor:pointer}button,select{background:#24333c;border:1px solid #3f525d;color:inherit;padding:7px 12px;border-radius:6px;font:inherit;cursor:pointer}button:hover{border-color:#6eead0}#play{background:#6eead0;color:#11211d;min-width:80px;font-weight:600}
+main{position:relative;min-height:120px;flex:1;background:radial-gradient(#24323c,#0d141a)}canvas{width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}aside{position:absolute;left:3%;bottom:16px;color:#aec1ce;pointer-events:none;text-shadow:0 1px 3px #000}
+section{background:#131c23;justify-content:center}footer{border-top:1px solid #364149}#seek{flex:1;min-width:130px}output{font:13px monospace}#stats{margin-left:auto}#error{position:absolute;top:10%;left:10%;color:#ff9788}
+</style>
+<header><b>NeDO</b><span>Rollout inspector</span><output id="stats"></output><button id="reset">Reset view</button></header>
+<main><canvas></canvas><div id="error"></div><aside>Drag to orbit · Shift + drag to pan · Scroll to zoom</aside></main>
+<section>
+<label><input type="checkbox" checked id="solid"> Solid</label>
+<label><input type="checkbox" checked id="wire"> Wireframe</label>
+<label><input type="checkbox" checked id="body"> Body</label>
+<label style="color:#ffbd63"><input type="checkbox" checked id="seam"> Stitches</label>
+<label style="color:#e3ff70"><input type="checkbox" checked id="anchor"> Attachments</label>
+</section>
+<footer><button id="back" aria-label="Previous frame">◀</button><button id="play">Play</button><button id="next" aria-label="Next frame">▶</button>
+<input id="seek" aria-label="Frame" type="range" min="0" value="0"><output id="clock"></output>
+<select id="speed" aria-label="Playback speed"><option value="0.025">0.025×</option><option value="0.1">0.1×</option><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option></select></footer>
+<script>
+'use strict';
+const data = /*PAYLOAD*/;
+const $ = id => document.getElementById(id);
+const canvas = document.querySelector('canvas');
+const gl = canvas.getContext('webgl2',{antialias:true});
+function fail(message){ $('error').textContent = message; throw Error(message); }
+if(!gl) fail('WebGL 2 unavailable. Enable hardware acceleration in your browser.');
+const program = gl.createProgram();
+function shader(type, source){
+  const s = gl.createShader(type);
+  gl.shaderSource(s,source); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) fail(gl.getShaderInfoLog(s));
+  gl.attachShader(program,s);
+}
+shader(gl.VERTEX_SHADER,`#version 300 es
+layout(location=0) in vec3 position;
+layout(location=1) in float component;
+uniform vec3 center;
+uniform vec4 camera;
+uniform vec2 scale;
+uniform vec3 tint;
+uniform float radius;
+out vec3 viewPos, color;
+void main(){
+  vec3 p=position-center;
+  vec2 c=cos(camera.xy),s=sin(camera.xy);
+  float z=s.x*p.x+c.x*p.z;
+  viewPos=vec3(c.x*p.x-s.x*p.z,c.y*p.y-s.y*z,s.y*p.y+c.y*z);
+  gl_Position=vec4(viewPos.xy*scale+camera.zw,-viewPos.z/(radius*12.),1.);
+  gl_PointSize=8.;
+  color=tint.x<0.? vec3(.58)+.36*cos(vec3(3.25,1.1,.2)+component*2.4) : tint;
+}`);
+shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;
+in vec3 viewPos,color;
+uniform bool lit;
+out vec4 pixel;
+void main(){
+  float light=1.;
+  if(lit){
+    vec3 n=normalize(cross(dFdx(viewPos),dFdy(viewPos)));
+    light=.55+.45*abs(dot(n,normalize(vec3(-.3,.6,1.))));
+  }
+  pixel=vec4(color*light,1.);
+}`);
+gl.linkProgram(program);
+if(!gl.getProgramParameter(program,gl.LINK_STATUS)) fail(gl.getProgramInfoLog(program));
+gl.useProgram(program);
+const uniform = name => gl.getUniformLocation(program,name);
+gl.uniform3fv(uniform('center'),data.center); gl.uniform1f(uniform('radius'),data.size);
+function decode(key,type=Float32Array){
+  const raw=atob(data[key]); delete data[key];
+  const bytes=new Uint8Array(raw.length);
+  for(let i=0;i<bytes.length;i++) bytes[i]=raw.charCodeAt(i);
+  return new type(bytes.buffer);
+}
+const times=data.times, count=times.length;
+const positions=decode('positions'), faces=decode('faces',Uint32Array), groups=decode('groups');
+const body=decode('body'), bodyFaces=decode('bodyFaces',Uint32Array);
+const seams=decode('seams',Uint32Array), ratios=decode('ratios');
+const targets=decode('targets'), ids=decode('ids',Uint32Array);
+const lines=new Uint32Array(faces.length*2);
+for(let i=0;i<faces.length;i+=3){
+  const [a,b,c]=faces.subarray(i,i+3); lines.set([a,b,b,c,c,a],2*i);
+}
+$('stats').textContent=`${groups.length.toLocaleString()} vertices · ${faces.length/3} triangles`;
+for(const [key,n] of [['body',bodyFaces.length],['seam',ratios.length],['anchor',ids.length]]) $(key).parentElement.hidden=!n;
+function indices(array){
+  const buffer=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,array,gl.STATIC_DRAW);
+  return {buffer,count:array.length};
+}
+const surface=indices(faces), edges=indices(lines), collider=indices(bodyFaces);
+function attribute(index,size,array,buffer){
+  gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+  gl.bufferData(gl.ARRAY_BUFFER,array,gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(index); gl.vertexAttribPointer(index,size,gl.FLOAT,false,0,0);
+}
+attribute(1,1,groups,gl.createBuffer());
+const vertexBuffer=gl.createBuffer();
+const setPoints = points => attribute(0,3,points,vertexBuffer);
+function style(color,lit){
+  gl.uniform3fv(uniform('tint'),color); gl.uniform1i(uniform('lit'),lit);
+}
+function draw(mesh,color,wire=false){
+  style(color,!wire); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.buffer);
+  gl.drawElements(wire?gl.LINES:gl.TRIANGLES,mesh.count,gl.UNSIGNED_INT,0);
+}
+function markers(vertices,color){
+  setPoints(vertices); style(color,false);
+  gl.drawArrays(gl.LINES,0,vertices.length/3); gl.drawArrays(gl.POINTS,0,vertices.length/3);
+}
+let frame=0,yaw,pitch,zoom,panX,panY;
+function slice(array){
+  const length=array.length/count;
+  return array.subarray(frame*length,(frame+1)*length);
+}
+function render(){
+  const scale=1.8*zoom*Math.min(canvas.width,canvas.height)/data.size;
+  gl.uniform4f(uniform('camera'),yaw,pitch,panX,panY);
+  gl.uniform2f(uniform('scale'),scale/canvas.width,scale/canvas.height);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1,1);
+  gl.disableVertexAttribArray(1);
+  if($('body').checked && collider.count){setPoints(slice(body));draw(collider,[.29,.36,.42]);}
+  const p=slice(positions); setPoints(p); gl.enableVertexAttribArray(1);
+  if($('solid').checked) draw(surface,[-1,0,0]);
+  if($('wire').checked) draw(edges,$('solid').checked?[.09,.19,.25]:[.5,.9,1],true);
+  gl.disableVertexAttribArray(1); gl.disable(gl.DEPTH_TEST);
+  if($('seam').checked && ratios.length){
+    const links=new Float32Array(ratios.length*6);
+    ratios.forEach((r,i)=>{
+      const [a,b,c]=seams.subarray(3*i,3*i+3);
+      for(let k=0;k<3;k++){
+        links[6*i+k]=p[3*a+k]; links[6*i+3+k]=(1-r)*p[3*b+k]+r*p[3*c+k];
+      }
+    });
+    markers(links,[1,.67,.16]);
+  }
+  if($('anchor').checked && ids.length){
+    const links=new Float32Array(ids.length*6), goals=slice(targets);
+    ids.forEach((v,i)=>{links.set(p.subarray(v*3,v*3+3),6*i);links.set(goals.subarray(i*3,i*3+3),6*i+3);});
+    markers(links,[.85,1,.35]);
+  }
+  $('seek').value=frame;
+  $('clock').textContent=`${frame+1} / ${count} · ${times[frame].toFixed(4)} s`;
+}
+function reset(){yaw=.5;pitch=.4;zoom=1;panX=panY=0;render();}
+$('reset').onclick=reset;
+new ResizeObserver(()=>{
+  canvas.width=canvas.clientWidth*devicePixelRatio;canvas.height=canvas.clientHeight*devicePixelRatio;
+  gl.viewport(0,0,canvas.width,canvas.height);render();
+}).observe(canvas);
+canvas.onpointerdown=e=>canvas.setPointerCapture(e.pointerId);
+canvas.onpointermove=e=>{
+  if(!canvas.hasPointerCapture(e.pointerId)) return;
+  if(e.shiftKey || e.buttons===2){panX+=2*e.movementX/canvas.clientWidth;panY-=2*e.movementY/canvas.clientHeight;}
+  else {yaw-=e.movementX*.01; pitch=Math.max(-1.57,Math.min(1.57,pitch+e.movementY*.01));}
+  render();
+};
+canvas.oncontextmenu=e=>e.preventDefault();
+canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.05,Math.min(150,zoom*Math.exp(-e.deltaY*.001)));render();};
+document.querySelectorAll('section input').forEach(box=>box.onchange=render);
+$('seek').max=count-1;
+$('speed').value=times[count-1]<.15?'0.025':'1';
+let request=0,previous,time;
+function stop(){cancelAnimationFrame(request);request=0;$('play').textContent='Play';}
+function tick(now){
+  time+=(now-previous)*.001*Number($('speed').value);previous=now;
+  if(frame===count-1){frame=0;time=times[0];}
+  while(frame+1<count && times[frame+1]<=time) frame++;
+  render();request=requestAnimationFrame(tick);
+}
+function seek(i){stop();frame=Math.max(0,Math.min(i,count-1));render();}
+$('play').onclick=()=>{
+  if(request) return stop();
+  previous=performance.now();time=times[frame];$('play').textContent='Pause';request=requestAnimationFrame(tick);
+};
+$('seek').oninput=e=>seek(Number(e.target.value));
+$('back').onclick=()=>seek(frame-1);$('next').onclick=()=>seek(frame+1);
+document.onkeydown=e=>{
+  if(e.target.matches('select,input,button')) return;
+  if(e.key===' ') $('play').click();
+  if(e.key==='ArrowLeft') seek(frame-1);
+  if(e.key==='ArrowRight') seek(frame+1);
+};
+reset();
+</script></html>

@@ -1,7 +1,6 @@
 // Division-plane truncation adapted from zhojyu/nedo@7fdfb8c collision/{dat,separators}.py (Apache-2.0).
 const SWEPT = true;
-const GAMMA = 0.85;
-const MAX_STEP = GAMMA * 0.02 * 0.5;
+const MAX_STEP = GAMMA * QUERY_RADIUS * 0.5;
 
 // Keep the unprojected inertial target for the energy, and the previous learned
 // displacement for the network. Only direction is scratch between proposals.

@@ -4,13 +4,16 @@ from pathlib import Path
 
 import numpy as np
 import wgpu
+import yaml
 
 from . import Solver, beam, cloth
 from .body import moving_platform
 from .gpu import device_for
 from .mesh import panels, two_sheets
 from .network import DEFAULT
+from .plan import configure
 from .scene import attached_panels, load_body, load_garment
+from .viewer import export_viewer
 
 
 def surface(mesh):
@@ -48,6 +51,11 @@ def main(argv=None):
         default="beam-mass-ratio",
     )
     scene.add_argument(
+        "--config",
+        type=Path,
+        help="Upstream YAML plan for a prescribed garment sequence",
+    )
+    scene.add_argument(
         "--scene-dir",
         type=Path,
         help="Directory containing garment.npz and body.npz (WebGPU)",
@@ -68,14 +76,13 @@ def main(argv=None):
         type=Path,
         help="WebGPU collider NPZ: body_faces (outward winding), body_positions (static, timestamped or one pose per step, last held)",
     )
-    parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--steps", type=int)
     parser.add_argument(
         "--stride",
         type=int,
-        default=1,
-        help="Physics steps per saved frame; must divide steps",
+        help="Physics steps per saved frame (always includes the final step)",
     )
-    parser.add_argument("--iterations", type=int, default=15)
+    parser.add_argument("--iterations", type=int)
     parser.add_argument(
         "--dt",
         type=float,
@@ -91,13 +98,12 @@ def main(argv=None):
     )
     parser.add_argument(
         "--dat",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Limit cloth motion with separating planes (WebGPU only; implies --self-collision)",
     )
     parser.add_argument(
         "--contact-radius",
         type=float,
-        default=0.002,
         help="Cloth contact distance in metres",
     )
     parser.add_argument(
@@ -105,14 +111,40 @@ def main(argv=None):
         action="store_true",
         help="Report maximum vertex distance from a matching CPU simulation over saved frames",
     )
+    scene.add_argument(
+        "--view",
+        type=Path,
+        help="Create offline HTML playback from a saved rollout NPZ or output directory; skips simulation",
+    )
+    parser.add_argument(
+        "--html",
+        action="store_true",
+        help="Save an interactive rollout.html alongside the simulation",
+    )
     parser.add_argument("--output", type=Path, default=Path("outputs/demo"))
     args = parser.parse_args(argv)
+    if args.view:
+        try:
+            export_viewer(args.view)
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(str(exc))
+        return
     if args.list_adapters:
         for i, adapter in enumerate(wgpu.gpu.enumerate_adapters_sync()):
             print(i, adapter.summary)
         return
-    if args.steps < 1 or args.stride < 1 or args.steps % args.stride:
-        parser.error("steps and stride must be positive, and stride must divide steps")
+    try:
+        plan, settings = configure(args)
+    except (TypeError, KeyError, ValueError, OSError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    if (
+        type(args.stride) != int
+        or args.stride < 1
+        or type(args.iterations) != int
+        or args.iterations < 1
+    ):
+        parser.error("iterations and stride must be positive integers")
+    physics = plan.get("physics", {})
     device = None
     if args.adapter is not None:
         adapters = wgpu.gpu.enumerate_adapters_sync()
@@ -139,11 +171,20 @@ def main(argv=None):
     positions = velocities = anchors = body = None
     try:
         if args.body:
-            body = load_body(args.body)
+            body = load_body(args.body, plan.get("exclude_hand_contact", False))
         if args.mesh:
-            mesh, positions, velocities, anchors = load_garment(args.mesh)
+            mesh, positions, velocities, anchors = load_garment(args.mesh, plan)
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
+    if args.steps is None:
+        if body.times is None:
+            parser.error("Missing timestamps; specify --steps")
+        duration = body.times[-1] + plan.get("hold_seconds", 0.0)
+        args.steps = int(np.floor(duration / args.dt + 1e-7))
+    if type(args.steps) != int or args.steps < 1:
+        parser.error(
+            "Expected positive steps, or specify --steps for a static sequence"
+        )
     if anchors is not None and body is None:
         parser.error("Garment attachments require --body or --scene-dir")
     if args.scene == "attached":
@@ -173,7 +214,9 @@ def main(argv=None):
         "weights": args.weights,
         "iterations": args.iterations,
         "dt": args.dt if args.dt is not None else (1 / 120 if is_beam else 1 / 300),
-        "damping": 8 if is_beam else 0,
+        "settings": settings,
+        "gravity": physics.get("gravity", 9.81),
+        "damping": physics.get("damping_rate", 8 if is_beam else 0),
         "floor": args.floor,
         "positions": positions,
         "velocities": velocities,
@@ -192,11 +235,12 @@ def main(argv=None):
     backend = solver.gpu.device.adapter.summary if solver.gpu else "NumPy CPU"
     print(f"{backend}: {len(mesh.rest)} vertices, {args.steps} steps", flush=True)
     frames = [solver.positions()]
-    for _ in range(args.steps // args.stride):
-        solver.step(args.stride)
+    steps = np.append(np.arange(0, args.steps, args.stride), args.steps)
+    for count in np.diff(steps):
+        solver.step(int(count))
         frames.append(solver.positions())
         if reference:
-            reference.step(args.stride)
+            reference.step(int(count))
             delta = frames[-1].astype("d") - reference.positions()
             max_error = max(max_error, float(np.linalg.norm(delta, axis=1).max()))
     if args.scene == "impact":
@@ -211,7 +255,6 @@ def main(argv=None):
     if reference:
         print(f"Maximum vertex error vs CPU: {max_error:.6g} m")
     args.output.mkdir(parents=True, exist_ok=True)
-    steps = np.arange(0, args.steps + 1, args.stride)
     path = args.output / "rollout.npz"
     poses = (
         [body.pose(step, solver.dt) for step in steps]
@@ -244,6 +287,7 @@ def main(argv=None):
                 "backend": backend,
                 "iterations": args.iterations,
                 "dat": args.dat,
+                "contact_settings": vars(settings),
                 "weights": args.weights.name,
                 "self_collision": contact,
                 "contact_radius": args.contact_radius if contact else None,
@@ -251,8 +295,13 @@ def main(argv=None):
             }
         ),
     )
-    (args.output / "plan.yaml").write_text("render: {direction: [1.0, 0.6, 1.4]}\n")
+    render = plan.get("render", {"direction": [1.0, 0.6, 1.4]})
+    (args.output / "plan.yaml").write_text(
+        yaml.safe_dump({"render": render}), encoding="utf8"
+    )
     print(f"Saved {len(frames)} frames to {path}")
+    if args.html:
+        export_viewer(path)
 
 
 if __name__ == "__main__":

@@ -46,11 +46,11 @@ fn body_gradient(@builtin(global_invocation_id) id:vec3u) {
     if (id.x >= N) { return; }
     let plane = planes[id.x];
     let node = nodes[id.x];
-    let depth = 0.002-dot(node.x-plane.point,plane.normal);
+    let depth = BODY_RADIUS-dot(node.x-plane.point,plane.normal);
     if (depth <= 0.0 || dot(plane.normal,plane.normal) == 0.0) { return; }
-    let load = 1000.0*depth*depth/0.002;
+    let load = BODY_STIFFNESS*depth*depth/BODY_RADIUS;
     let relative = node.x-node.start-plane.motion;
     let slip = relative-dot(relative,plane.normal)*plane.normal;
-    let ratio = min(length(slip)/(0.01*DT),1.0);
-    nodes[id.x].g += load*(0.6*ratio*(2.0-ratio)*slip/max(length(slip),1e-20)-plane.normal);
+    let ratio = min(length(slip)/(FRICTION_EPS*DT),1.0);
+    nodes[id.x].g += load*(FRICTION*ratio*(2.0-ratio)*slip/max(length(slip),1e-20)-plane.normal);
 }
