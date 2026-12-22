@@ -253,7 +253,7 @@ class NEDO_PT_physics(bpy.types.Panel):
             box.label(text=line)
         row = layout.row()
         row.scale_y = 1.4
-        row.enabled = bool(s.garment and preferences(context).python)
+        row.enabled = bool(s.garment)
         row.operator("nedo.bake", icon="PLAY")
 
 
