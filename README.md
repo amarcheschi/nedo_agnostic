@@ -4,15 +4,23 @@ Import a `rollout.npz` or simulate your own garment on a WebGPU adapter. The add
 
 ## Install the extension (Blender 4.2 or newer)
 
-1. Use `dist/nedo_physics.zip` if supplied. To build it from this branch, run `python blender/package.py` from the repository root. **Do not install the whole repository ZIP.**
+1. Download `nedo_physics.zip` from the [latest GitHub Release](../../releases/latest) (or build it locally by running `python blender/package.py` from the repository root). **Do not install the whole repository ZIP.**
 2. In Blender, open **Edit → Preferences → Add-ons → ▾ → Install from Disk**, select `nedo_physics.zip` without unzipping it, and enable **NeDO Physics**.
 3. Save the `.blend` so `//nedo_cache/` points to a directory next to it, or choose an absolute cache directory. In Object Mode, hover over the 3D Viewport and press **N → NeDO**.
 
-### First try: import Kick without rerunning it
+### Quick test: verify the extension works
 
-Set the scene frame rate first. Enable **Import body** and **Fit end frame to import**, click **Import rollout.npz** and select `kick-parallel/rollout.npz`. Alternatively, use **File → Import → NeDO Rollout (.npz)**. Hide the default cube if necessary, press Home to frame the scene and scrub the timeline.
+Before testing a bake, make sure you have set up the solver Python environment below and selected it in **Preferences → Add-ons → NeDO Physics → Solver Python**.
 
-The importer converts Y-up metres to Blender's Z-up scene units and interpolates the saved `times` at the scene FPS, starting at the scene start frame. A 30-step Kick run at 300 Hz only lasts **0.1 seconds**. At 30 fps that's four frames including the initial pose, not 16 frames. To inspect all 16 stride-2 samples, set 150 fps before import. Reimport if you change the FPS. The last pose is held if the last interval is shorter than one frame. NPZ imports reconstruct triangle surfaces, not UVs, materials or a rig.
+1. In Blender's **N → NeDO** sidebar, click **List GPUs** and confirm your WebGPU adapter appears. Set **Adapter** to its index (e.g. `0`), or leave `-1` for automatic selection.
+2. Run a quick pin-and-drop bake following **Bake a first garment** below (a subdivided plane with two pinned corners, frames 1–12 at 30 fps, **Self contact** Off).
+3. You can also test the CLI directly from a terminal (without Blender) to verify WebGPU simulation works:
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m nedo_agnostic --scene cloth --steps 30 --stride 2 --output outputs/test_cloth
+   ```
+   That generates `outputs/test_cloth/rollout.npz`, which you can import into Blender via **File → Import → NeDO Rollout (.npz)** (or **Import rollout.npz** in the sidebar).
+
+The importer converts Y-up metres to Blender's Z-up scene units and interpolates the saved `times` at the scene FPS, starting at the scene start frame. Reimport if you change the FPS. The last pose is held if the last interval is shorter than one frame. NPZ imports reconstruct triangle surfaces, not UVs, materials or a rig.
 
 ## Enable baking on Windows
 
