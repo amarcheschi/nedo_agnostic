@@ -105,7 +105,8 @@ def configure(args):
     if plan.get("scene", {}).get("type") == "cloth_sphere":
         args.scene = "sphere"
     elif args.config:
-        args.scene_dir = args.config.parent / plan["sequence"]
+        root = args.examples_dir if args.example else args.config.parent
+        args.scene_dir = root / plan["sequence"]
     for key in ("resolution", "layers"):
         value = getattr(args, key)
         if value is not None:

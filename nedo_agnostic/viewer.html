@@ -87,6 +87,7 @@ const body=decode('body'), bodyFaces=decode('bodyFaces',Uint32Array);
 const seams=decode('seams',Uint32Array), ratios=decode('ratios');
 const pins=decode('pins',Uint32Array);
 const targets=decode('targets'), ids=decode('ids',Uint32Array);
+if(faces.length/3>10000) $('wire').checked=false;
 const components = new Set(groups);
 $('layer').hidden = components.size < 2;
 for(let i=0;i<components.size;i++) $('layer').add(new Option(`Layer ${i+1}`,i));

@@ -6,6 +6,42 @@ from .gpu import shader
 from .plan import DEFAULT_SETTINGS
 
 
+class _ClipBounds:
+    """Refit the same skip-linked tree once per source animation interval."""
+
+    def __init__(self, buffer, packed, faces):
+        self.buffer = buffer
+        self.packed = packed
+        self.vertices = faces[:, :3].ravel()
+        links = packed[:, 8:11].view("u4")
+        self.leaves = np.flatnonzero(links[:, 2])
+        self.starts = 3 * links[self.leaves, 1]
+        self.levels = []
+        level = np.array([0])
+        while len(parents := level[links[level, 2] == 0]):
+            left = parents + 1
+            right = links[left, 0]
+            self.levels.append((parents, left, right))
+            level = np.concatenate((left, right))
+        self.interval = None
+
+    def update(self, queue, positions, index):
+        if index == self.interval:
+            return
+        a, b = positions[index : index + 2]
+        # Round outward for float32 interpolation at intermediate steps.
+        margin = 4 * np.finfo("f").eps * max(1.0, np.abs(a).max(), np.abs(b).max())
+        for op, offset, adjust in ((np.minimum, 0, -margin), (np.maximum, 4, margin)):
+            values = self.packed[:, offset : offset + 3]
+            values[self.leaves] = (
+                op.reduceat(op(a, b)[self.vertices], self.starts, axis=0) + adjust
+            )
+            for parents, left, right in reversed(self.levels):
+                values[parents] = op(values[left], values[right])
+        queue.write_buffer(self.buffer, 0, self.packed)
+        self.interval = index
+
+
 class Body:
     def __init__(self, positions, faces, timestamps=None):
         p = np.asarray(positions, dtype="f")
@@ -122,7 +158,10 @@ class Body:
         )
         if attachments is not None:
             attachments.install(gpu, self, source, offset + 2)
-        return pose
+        clip = None
+        if self.times is not None and len(self.times) > 2:
+            clip = _ClipBounds(gpu.buffers[offset], bounds, faces)
+        return pose, clip
 
     def upload_step(self, gpu, buffer, step, dt=None):
         if self.times is not None:
@@ -130,6 +169,14 @@ class Body:
                 return
         elif step >= len(self.positions):
             return
+        buffer, clip = buffer
+        if clip is not None:
+            # body_query finds the closest triangle in the pre-step pose only.
+            index = min(
+                np.searchsorted(self.times, step * dt, side="right") - 1,
+                len(self.times) - 2,
+            )
+            clip.update(gpu.device.queue, self.positions, index)
         values = np.zeros((self.positions.shape[1], 2, 4), "f")
         values[:, 0, :3] = self.pose(step, dt)
         values[:, 1, :3] = self.pose(step + 1, dt)

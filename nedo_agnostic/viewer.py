@@ -73,6 +73,13 @@ def _payload(data):
         raise ValueError("Missing attachment data")
     lo = x.min((0, 1)).astype("d")
     hi = x.max((0, 1)).astype("d")
+    if (
+        body.size
+        and "metadata_json" in data
+        and json.loads(data["metadata_json"].item()).get("example")
+    ):
+        lo = np.minimum(lo, body.min((0, 1)))
+        hi = np.maximum(hi, body.max((0, 1)))
     return {
         "times": times.tolist(),
         "center": ((lo + hi) * 0.5).tolist(),

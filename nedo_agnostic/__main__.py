@@ -9,6 +9,7 @@ import yaml
 
 from . import Solver, beam, cloth
 from .body import moving_platform
+from .examples import DIGESTS, PRESETS, prepare_example
 from .gpu import device_for
 from .mesh import panels, two_sheets
 from .network import DEFAULT
@@ -52,6 +53,22 @@ def main(argv=None):
             "sphere",
         ],
         default="beam-mass-ratio",
+    )
+    scene.add_argument(
+        "--example",
+        choices=sorted(DIGESTS),
+        help="Run an original NeDO garment with its prescribed motion",
+    )
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help="Fetch missing --example data from the official Dropbox (~309 MB, cached)",
+    )
+    parser.add_argument(
+        "--examples-dir",
+        type=Path,
+        default=Path.home() / ".cache" / "nedo-agnostic" / "nedo-examples",
+        help="Directory containing example folders or nedo-examples.zip",
     )
     scene.add_argument(
         "--config",
@@ -142,6 +159,10 @@ def main(argv=None):
         for i, adapter in enumerate(wgpu.gpu.enumerate_adapters_sync()):
             print(i, adapter.summary)
         return
+    if args.download and not args.example:
+        parser.error("--download requires --example")
+    if args.example:
+        args.config = PRESETS / f"{args.example}.yaml"
     try:
         plan, settings = configure(args)
     except (TypeError, KeyError, ValueError, OSError, yaml.YAMLError) as exc:
@@ -185,6 +206,8 @@ def main(argv=None):
     layers = args.scene in ("two-sheets", "impact")
     positions = velocities = anchors = body = motion = None
     try:
+        if args.example:
+            prepare_example(args.example, args.examples_dir, args.download)
         if args.scene == "sphere":
             from .sphere import cloth_sphere
 
@@ -341,6 +364,7 @@ def main(argv=None):
                 "simulation_seconds": elapsed,
                 "solver_buffer_bytes": buffer_bytes,
                 "scene_parameters": plan.get("scene"),
+                "example": args.example,
                 "iterations": args.iterations,
                 "dat": args.dat,
                 "contact_settings": vars(settings),
