@@ -3,6 +3,7 @@
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import bpy
@@ -15,6 +16,8 @@ _FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def command(python):
+    if not python or not str(python).strip():
+        return [sys.executable, "-X", "utf8", "-u", "-m", "nedo_agnostic"]
     if not Path(python).is_absolute() or not Path(python).is_file():
         raise ValueError(
             "Select the external Python executable in NeDO add-on preferences"

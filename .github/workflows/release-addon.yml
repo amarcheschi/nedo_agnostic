@@ -8,8 +8,20 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: linux-x64
+            os: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -17,24 +29,44 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
 
-      - name: Build Blender extension ZIP
-        run: python blender/package.py
-
-      - name: Generate SHA-256 checksum
+      - name: Build wheels (nedo_agnostic + dependencies)
+        shell: bash
         run: |
-          cd dist
-          sha256sum nedo_physics.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          mkdir -p build_wheels
+          python -m pip install --upgrade pip build
+          python -m pip wheel . --wheel-dir build_wheels
 
-      - name: Upload artifact
+      - name: Package self-contained Blender extension ZIP
+        shell: bash
+        run: |
+          python blender/package.py \
+            --wheels-dir build_wheels \
+            --output "dist/nedo_physics-${{ matrix.platform }}.zip"
+
+      - name: Upload platform artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nedo_physics
-          path: |
-            dist/nedo_physics.zip
-            dist/SHA256SUMS.txt
+          name: nedo_physics-${{ matrix.platform }}
+          path: dist/nedo_physics-${{ matrix.platform }}.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum nedo_physics-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create or update rolling GitHub release
         uses: softprops/action-gh-release@v2
@@ -42,10 +74,10 @@ jobs:
           tag_name: latest
           name: Latest Blender Add-on Build
           body: |
-            Automated build from commit `${{ github.sha }}` on `${{ github.ref_name }}`.
+            Automated self-contained builds from commit `${{ github.sha }}` on `${{ github.ref_name }}`.
 
-            Install `nedo_physics.zip` via **Edit → Preferences → Add-ons → ▾ → Install from Disk** (do not unzip it).
+            Download the ZIP for your platform (`windows-x64`, `macos-arm64`, or `linux-x64`) and install it via **Edit → Preferences → Add-ons → ▾ → Install from Disk** (do not unzip it). All Python dependencies (`nedo_agnostic`, `wgpu`, `scipy`, `PyYAML`, `trimesh`) are bundled inside — no `.venv` or manual `pip install` needed.
           make_latest: "true"
           files: |
-            dist/nedo_physics.zip
+            dist/nedo_physics-*.zip
             dist/SHA256SUMS.txt
