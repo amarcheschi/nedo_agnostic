@@ -40,6 +40,11 @@ def main(argv=None):
         action="store_true",
         help="Report GPU time shares by kernel (adds synchronization overhead)",
     )
+    parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="Print completed and total solver steps after each saved frame",
+    )
     parser.add_argument("--list-adapters", action="store_true")
     parser.add_argument("--adapter", type=int, help="Index from --list-adapters")
     parser.add_argument("--backend", choices=["webgpu", "cpu"], default="webgpu")
@@ -212,7 +217,9 @@ def main(argv=None):
         if args.body:
             parser.error("Do not combine --scene-dir and --body")
         args.mesh = args.scene_dir / "garment.npz"
-        if not twist or settings.body_stiffness or plan.get("attachment_stiffness"):
+        if plan.get("body") is not False and (
+            not twist or settings.body_stiffness or plan.get("attachment_stiffness")
+        ):
             args.body = args.scene_dir / "body.npz"
     if args.body and args.scene == "twist":
         parser.error(
@@ -328,12 +335,14 @@ def main(argv=None):
     frames = [solver.positions(include_body=True)]
     steps = np.append(np.arange(0, args.steps, args.stride), args.steps)
     elapsed = 0.0
-    for count in np.diff(steps):
+    for step, count in zip(steps[1:], np.diff(steps), strict=True):
         started = time.perf_counter()
         solver.step(int(count))
         frames.append(solver.positions(include_body=True))
         # Frame download synchronizes submitted work; exclude optional CPU comparisons.
         elapsed += time.perf_counter() - started
+        if args.progress:
+            print(f"PROGRESS {step} {args.steps}", flush=True)
         if reference:
             reference.step(int(count))
             delta = frames[-1].astype("d") - reference.positions()

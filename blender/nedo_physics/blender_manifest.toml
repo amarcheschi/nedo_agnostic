@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+id = "nedo_physics"
+version = "0.1.0"
+name = "NeDO Physics"
+tagline = "Bake garments with WebGPU and play NeDO caches on the timeline"
+maintainer = "amarcheschi"
+type = "add-on"
+tags = ["Physics", "Animation"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+website = "https://github.com/amarcheschi/nedo_agnostic/tree/blender-addon"
+
+[permissions]
+files = "Read rollouts and write scene data, logs and mesh caches"
