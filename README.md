@@ -1,4 +1,4 @@
-# NeDO Physics for Blender
+# NeDO Physics for Blender on any GPU
 
 Import a `rollout.npz` or simulate your own garment on a WebGPU adapter. The add-on runs this branch's [NeDO](https://github.com/zhojyu/nedo) solver in a separate Python process. Playback uses native Blender Mesh Cache modifiers, not Python frame handlers. Baking is offline, not real-time. No CUDA, ROCm or PyTorch installation is needed.
 
