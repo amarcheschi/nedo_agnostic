@@ -50,8 +50,15 @@ class Compute:
         constants, packed = pack_weights(weights)
         nc = n if cloth_count is None else cloth_count
         parts = 1 if n == nc else 2
+        block = 128
+        cloth_blocks = (nc + block - 1) // block
+        partials = 0
+        if max(nc, n - nc) > 2 * block:
+            partials = cloth_blocks + (n - nc + block - 1) // block
         self.source = (
-            f"const N = {n}u; const NC = {nc}u;\n" + constants + shader("network")
+            f"const N = {n}u; const NC = {nc}u;\n"
+            f"const CONTROL_BLOCK = {block}u; const CLOTH_BLOCKS = {cloth_blocks}u;\n"
+            f"const CONTROL_PARTIALS = {partials}u;\n" + constants + shader("network")
         )
         self.buffers = [
             self.upload(self.state),
@@ -59,21 +66,21 @@ class Compute:
             self.upload(packed),
             self.upload(np.r_[rows + n + 1, neighbors].astype("u4")),
             self.scratch(n * 96 * 8),
-            self.scratch(n * 96 * 4),
+            self.scratch((n + partials) * 96 * 4),
         ]
         self.groups = (n + 63) // 64
         tiles = (n + 3) // 4
         self.kernels = {}
-        self.add(
-            self.source,
-            {
-                "rms": (parts, [0, 1]),
-                "encode": (tiles, [0, 1, 2, 4]),
-                "propagate": (tiles, [0, 2, 3, 4, 5]),
-                "control": (parts, [1, 2, 5]),
-                "update": (self.groups, [0, 1]),
-            },
-        )
+        entries = {
+            "rms": (parts, [0, 1]),
+            "encode": (tiles, [0, 1, 2, 4]),
+            "propagate": (tiles, [0, 2, 3, 4, 5]),
+        }
+        if partials:
+            entries["control_partials"] = (partials, [5])
+        entries["control"] = (parts, [1, 2, 5])
+        entries["update"] = (self.groups, [0, 1])
+        self.add(self.source, entries)
         self.network = list(self.kernels)
 
     def upload(self, data):

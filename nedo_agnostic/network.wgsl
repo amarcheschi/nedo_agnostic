@@ -162,13 +162,34 @@ fn head(c: u32, first: u32, second: u32) -> vec3f {
     return vec3f(b[0], b[1], b[2]);
 }
 
-@compute @workgroup_size(96)
-fn control(@builtin(local_invocation_index) c: u32, @builtin(workgroup_id) group: vec3u) {
-    let first = select(0u, NC, group.x==1u);
-    let end = select(NC, N, group.x==1u);
+fn hidden_sum(c: u32, first: u32, end: u32) -> f32 {
     var sum = 0.0;
     for (var i = first; i < end; i++) { sum += hidden[i*96u+c]; }
-    a[c] = sum / f32(end-first);
+    return sum;
+}
+
+// Start a fresh block at the cloth/body boundary, even for a short cloth tail.
+// Partial sums live past the input rows, so groups never overwrite other inputs.
+@compute @workgroup_size(96)
+fn control_partials(@builtin(local_invocation_index) c: u32, @builtin(workgroup_id) group: vec3u) {
+    let body = group.x >= CLOTH_BLOCKS;
+    let block = group.x - select(0u, CLOTH_BLOCKS, body);
+    let first = select(0u, NC, body) + block * CONTROL_BLOCK;
+    let end = min(first + CONTROL_BLOCK, select(NC, N, body));
+    hidden[(N + group.x)*96u+c] = hidden_sum(c, first, end);
+}
+
+@compute @workgroup_size(96)
+fn control(@builtin(local_invocation_index) c: u32, @builtin(workgroup_id) group: vec3u) {
+    let body = group.x == 1u;
+    var first = select(0u, NC, body);
+    var end = select(NC, N, body);
+    let count = end - first;
+    if (CONTROL_PARTIALS != 0u) {
+        first = N + select(0u, CLOTH_BLOCKS, body);
+        end = N + select(CLOTH_BLOCKS, CONTROL_PARTIALS, body);
+    }
+    a[c] = hidden_sum(c, first, end) / f32(count);
     workgroupBarrier();
     let change = 2.0 * tanh(0.5 * head(c, scale_head_0, scale_head_2)) - vec3f(1);
     if (c == 0u) { history[group.x].log_scale = max(vec3f(-20), history[group.x].log_scale + change); }

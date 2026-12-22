@@ -16,6 +16,7 @@ class TestNetwork(unittest.TestCase):
         cpu = Reference(weights, graph, pinned)
         x = np.zeros((n, 3), "f")
         gpu = Compute(device_for(), weights, graph, pinned, x)
+        self.assertNotIn("control_partials", gpu.network)
         rng = np.random.default_rng(137)
         for magnitude in [1, 0.3, 0.1, 0]:
             g = magnitude * rng.normal(size=x.shape).astype("f")
@@ -26,6 +27,52 @@ class TestNetwork(unittest.TestCase):
             gpu.state[:] = gpu.read()
             np.testing.assert_allclose(gpu.state[:, 0, :3], x, atol=3e-8, rtol=1e-4)
             np.testing.assert_array_equal(gpu.state[pinned, 0, :3], 0)
+
+    def test_control_partials(self):
+        device = device_for()
+        weights = load_weights()
+        rng = np.random.default_rng(43)
+        for sizes in [(512,), (257, 139), (3, 513)]:
+            with self.subTest(sizes=sizes):
+                n = sum(sizes)
+                pinned = np.arange(n) % 13 == 0
+                x = np.zeros((n, 3), "f")
+                graph = adjacency(n, [])
+                gpu = Compute(device, weights, graph, pinned, x, cloth_count=sizes[0])
+                self.assertEqual(
+                    gpu.network[-3:], ["control_partials", "control", "update"]
+                )
+                refs = [
+                    Reference(weights, adjacency(len(p), []), p)
+                    for p in np.split(pinned, sizes[:-1])
+                ]
+                for _ in range(2):
+                    g = rng.standard_normal(x.shape).astype("f")
+                    g[sizes[0] :] *= 1000
+                    x = np.vstack(
+                        [
+                            ref.apply(pos, grad)
+                            for ref, pos, grad in zip(
+                                refs,
+                                np.split(x, sizes[:-1]),
+                                np.split(g, sizes[:-1]),
+                                strict=True,
+                            )
+                        ]
+                    )
+                    gpu.state[:, 1, :3] = g
+                    device.queue.write_buffer(gpu.buffers[0], 0, gpu.state)
+                    gpu.run(gpu.network)
+                    gpu.state[:] = gpu.read()
+                    scales = np.frombuffer(
+                        device.queue.read_buffer(gpu.buffers[1]), "f"
+                    ).reshape(-1, 4)[:, :3]
+                    np.testing.assert_allclose(
+                        scales, [r.log_scale for r in refs], atol=1e-5, rtol=0
+                    )
+                    np.testing.assert_allclose(
+                        gpu.state[:, 0, :3], x, atol=1e-7, rtol=1e-4
+                    )
 
     def test_profile_preserves_partial_tile_updates(self):
         adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
