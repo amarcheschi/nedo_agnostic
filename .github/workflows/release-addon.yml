@@ -2,9 +2,6 @@ name: Release Blender Add-on
 
 on:
   push:
-    branches:
-      - main
-      - master
   workflow_dispatch:
 
 permissions:
