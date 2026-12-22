@@ -70,3 +70,54 @@ blender --command extension validate dist/nedo_physics.zip
 ```
 
 For a real integration check in a disposable Python environment with a compatible `bpy` wheel and WebGPU adapter, install this branch and `bpy`, then run `python blender/smoke_test.py`. The test creates temporary objects and runs the solver. Do not run it in a working Blender scene. The extension is GPL-3.0-or-later (see `blender/nedo_physics/LICENSE`); the separate solver retains its repository license.
+
+## Benchmarks
+
+Measured on:
+
+- **CPU:** AMD Ryzen 5 1500X Quad-Core Processor (4 cores / 8 threads, x86-64 AVX2)
+- **GPU:** AMD Radeon RX 5700 XT (DiscreteGPU, 8 GB), WebGPU via Vulkan, AMD proprietary driver 24.9.1
+- **OS / runtime:** Windows 10 10.0.19045, Python 3.13.1, NumPy 2.1.3, Blender 5.3.1
+
+### Equitable comparison: `nedo_agnostic` (WebGPU) vs `Ni-zav/nedo-blender` (Native C99)
+
+Both optimized implementations ran on the **same generated flat cloth grids**, with identical rest vertices, faces, pinned flags, `dt = 1/240 s`, `iterations = 5`, `density = 0.2`, `tri_ke = 10`, `tri_ka = 20`, `edge_ke = 0.001`, `friction = 0.6`, `damping = 0`, `gravity = 9.81`, `contact_radius = 0.015`, warmup and step count. The C99 backend (`Native C99 + Win32 ThreadPool + AVX2/FMA GEMM`) comes from the `nedo-blender` v1.6.2 native accelerator wheel. Results are mean **ms per physics substep**; all runs ended finite.
+
+No self-collision / DAT (`compare_all_same.py`, 10 steps):
+
+| Case | Vertices | Triangles | nedo-blender Native C99 | nedo_agnostic WebGPU | WebGPU speedup |
+|---|---:|---:|---:|---:|---:|
+| 1K | 1,024 | 1,922 | 24.22 ms | 3.79 ms | 6.4× |
+| 5K | 5,041 | 9,800 | 105.06 ms | 4.62 ms | 22.7× |
+| 10K | 10,000 | 19,602 | 199.94 ms | 7.62 ms | 26.2× |
+| 25K | 24,964 | 49,298 | 528.21 ms | 16.96 ms | 31.1× |
+| 50K | 50,176 | 99,458 | 1085.56 ms | 32.50 ms | 33.4× |
+
+Self-collision + DAT (`compare_all_same.py --dat --steps 6`, 6 steps):
+
+| Case | Vertices | nedo-blender Native C99 | nedo_agnostic WebGPU | WebGPU speedup |
+|---|---:|---:|---:|---:|
+| 1K | 1,024 | 25.97 ms | 7.95 ms | 3.3× |
+| 5K | 5,041 | 123.62 ms | 13.30 ms | 9.3× |
+| 10K | 10,000 | 236.77 ms | 21.86 ms | 10.8× |
+| 25K | 24,964 | 1139.67 ms | 93.46 ms | 12.2× |
+| 50K | 50,176 | 2235.05 ms | 280.63 ms | 8.0× |
+
+Without contact, the GPU's advantage grows with mesh size up to **33×** at 50K vertices. With DAT + self-contact, the pair-traversal kernels dominate and the speedup settles at **3–12×**.
+
+### Real scenes: `nedo_agnostic` (WebGPU) vs Blender's built-in Cloth (CPU)
+
+Official `zhojyu/nedo` example scenes from `nedo-examples.zip`, using the same garment mesh, triangles, animated `body.npz` trajectory, and simulated duration (`dt = 1/300 s`, 10 steps per 30 fps frame, 6 frames = 50 physics steps; Blender Cloth `quality = 10`, `mass = 0.2`, matching stiffness and gravity, attachment vertices pinned, animated Collision body driven directly from `body.npz`). Results are **ms per simulated frame** (`compare_real_scenes.py`, `real_scenes_results.json`):
+
+| Scene | Garment verts | Body verts | Blender Cloth (CPU) | nedo_agnostic (WebGPU) | WebGPU speedup |
+|---|---:|---:|---:|---:|---:|
+| jump | 8,410 | 6,890 | 800.77 ms | 109.11 ms (10.91 ms/step) | 7.3× |
+| franka | 6,436 | 1,248 | 165.74 ms | 68.96 ms (6.90 ms/step) | 2.4× |
+| rumba | 15,656 | 12,814 | 616.19 ms | 155.31 ms (15.53 ms/step) | 4.0× |
+| ballet | 20,832 | 6,890 | 1090.08 ms | 189.76 ms (18.98 ms/step) | 5.7× |
+| basketball | 20,969 | 6,892 | 717.23 ms | 196.26 ms (19.63 ms/step) | 3.6× |
+| two-layers | 23,059 | 6,890 | 830.64 ms | 213.79 ms (21.38 ms/step) | 3.9× |
+| breakdancing | 14,024 | 6,892 | 466.42 ms | 136.46 ms (13.65 ms/step) | 3.4× |
+| kick | 30,464 | 14,352 | 1249.10 ms | 249.11 ms (24.91 ms/step) | 5.0× |
+
+These are wall-clock comparisons of two different physics models at matched geometry, collider motion and substep rate — Blender Cloth is CPU-only and has no learned optimizer, attachment constraints or DAT, so this measures solve time on the same scenes rather than physical equivalence.
