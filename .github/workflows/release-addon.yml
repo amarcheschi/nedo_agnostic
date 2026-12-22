@@ -1,0 +1,54 @@
+name: Release Blender Add-on
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Blender extension ZIP
+        run: python blender/package.py
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd dist
+          sha256sum nedo_physics.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nedo_physics
+          path: |
+            dist/nedo_physics.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create or update rolling GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Blender Add-on Build
+          body: |
+            Automated build from commit `${{ github.sha }}` on `${{ github.ref_name }}`.
+
+            Install `nedo_physics.zip` via **Edit → Preferences → Add-ons → ▾ → Install from Disk** (do not unzip it).
+          make_latest: "true"
+          files: |
+            dist/nedo_physics.zip
+            dist/SHA256SUMS.txt
