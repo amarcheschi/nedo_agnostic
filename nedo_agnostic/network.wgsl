@@ -8,7 +8,8 @@ struct Vertex {
 }
 struct History { log_scale: vec3f, rms: f32 }
 @group(0) @binding(0) var<storage, read_write> nodes: array<Vertex>;
-@group(0) @binding(1) var<storage, read_write> history: History;
+@group(0) @binding(1) var<storage, read_write> history: array<History>;
+fn part(i:u32) -> u32 { return select(0u,1u,i>=NC); }
 @group(0) @binding(2) var<storage, read> w: array<f32>;
 @group(0) @binding(3) var<storage, read> graph: array<u32>;
 @group(0) @binding(4) var<storage, read_write> encoded: array<vec2f>;
@@ -19,10 +20,12 @@ var<workgroup> b: array<f32, 96>;
 var<workgroup> wide: array<f32, 384>;
 
 @compute @workgroup_size(96)
-fn rms(@builtin(local_invocation_index) c: u32) {
+fn rms(@builtin(local_invocation_index) c: u32, @builtin(workgroup_id) group: vec3u) {
+    let first = select(0u, NC, group.x==1u);
+    let end = select(NC, N, group.x==1u);
     var peak = 0.0;
     var count = 0.0;
-    for (var i = c; i < N; i += 96u) {
+    for (var i = first+c; i < end; i += 96u) {
         if (nodes[i].pinned != 0.0) { nodes[i].g = vec3f(0); }
         else { count += 3.0; }
         let g = abs(nodes[i].g);
@@ -33,7 +36,7 @@ fn rms(@builtin(local_invocation_index) c: u32) {
     workgroupBarrier();
     for (var j = 0u; j < 96u; j++) { peak = max(peak, a[j]); }
     var sum = 0.0;
-    for (var i = c; i < N; i += 96u) {
+    for (var i = first+c; i < end; i += 96u) {
         let g = nodes[i].g / max(peak, 1.17549435e-38);
         sum += dot(g,g);
     }
@@ -43,7 +46,7 @@ fn rms(@builtin(local_invocation_index) c: u32) {
         var total = 0.0;
         var free = 0.0;
         for (var i = 0u; i < 96u; i++) { total += wide[i]; free += b[i]; }
-        history.rms = max(peak * sqrt(total / max(1.0, free)), 1.17549435e-38);
+        history[group.x].rms = max(peak * sqrt(total / max(1.0, free)), 1.17549435e-38);
     }
 }
 
@@ -81,8 +84,8 @@ fn layer_norm(c: u32, base: u32, value: f32) -> f32 {
 @compute @workgroup_size(96)
 fn encode(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) c: u32) {
     let i = group.x;
-    let inputs = array<vec3f, 3>(nodes[i].g/history.rms, nodes[i].prev_g/history.rms,
-                                 nodes[i].prev_dx / exp(history.log_scale));
+    let inputs = array<vec3f, 3>(nodes[i].g/history[part(i)].rms, nodes[i].prev_g/history[part(i)].rms,
+                                 nodes[i].prev_dx / exp(history[part(i)].log_scale));
     var val = w[input_encoder_0 + 864u + c];
     for (var k = 0u; k < 9u; k++) {
         let f = clamp(inputs[k/3u][k%3u], -100.0, 100.0);
@@ -127,13 +130,15 @@ fn propagate(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
 }
 
 @compute @workgroup_size(96)
-fn control(@builtin(local_invocation_index) c: u32) {
+fn control(@builtin(local_invocation_index) c: u32, @builtin(workgroup_id) group: vec3u) {
+    let first = select(0u, NC, group.x==1u);
+    let end = select(NC, N, group.x==1u);
     var sum = 0.0;
-    for (var i = 0u; i < N; i++) { sum += hidden[i*96u+c]; }
-    a[c] = sum / f32(N);
+    for (var i = first; i < end; i++) { sum += hidden[i*96u+c]; }
+    a[c] = sum / f32(end-first);
     workgroupBarrier();
     let change = 2.0 * tanh(0.5 * head(c, scale_head_0, scale_head_2)) - vec3f(1);
-    if (c == 0u) { history.log_scale = max(vec3f(-20), history.log_scale + change); }
+    if (c == 0u) { history[group.x].log_scale = max(vec3f(-20), history[group.x].log_scale + change); }
 }
 
 @compute @workgroup_size(64)
@@ -141,7 +146,7 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     if (i >= N) { return; }
     let before = nodes[i].x;
-    if (nodes[i].pinned == 0.0) { nodes[i].x = before + exp(history.log_scale) * nodes[i].direction; }
+    if (nodes[i].pinned == 0.0) { nodes[i].x = before + exp(history[part(i)].log_scale) * nodes[i].direction; }
     nodes[i].prev_dx = nodes[i].x - before;
     nodes[i].prev_g = nodes[i].g;
 }

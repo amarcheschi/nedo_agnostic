@@ -29,7 +29,7 @@ def device_for(adapter=None):
 
 
 class Compute:
-    def __init__(self, device, weights, graph, pinned, x, mass=None):
+    def __init__(self, device, weights, graph, pinned, x, mass=None, cloth_count=None):
         self.device = device
         n = len(x)
         if not 1 <= n <= device.limits["max-compute-workgroups-per-dimension"]:
@@ -43,10 +43,14 @@ class Compute:
             self.state[:, 1, 3] = mass
         rows, neighbors = graph
         constants, packed = pack_weights(weights)
-        self.source = f"const N = {n}u;\n" + constants + shader("network")
+        nc = n if cloth_count is None else cloth_count
+        parts = 1 if n == nc else 2
+        self.source = (
+            f"const N = {n}u; const NC = {nc}u;\n" + constants + shader("network")
+        )
         self.buffers = [
             self.upload(self.state),
-            self.upload(np.array([np.log(1e-4)] * 3 + [0], "f")),
+            self.upload(np.tile(np.array([np.log(1e-4)] * 3 + [0], "f"), parts)),
             self.upload(packed),
             self.upload(np.r_[rows + n + 1, neighbors].astype("u4")),
             self.scratch(n * 96 * 8),
@@ -57,10 +61,10 @@ class Compute:
         self.add(
             self.source,
             {
-                "rms": (1, [0, 1]),
+                "rms": (parts, [0, 1]),
                 "encode": (n, [0, 1, 2, 4]),
                 "propagate": (n, [0, 2, 3, 4, 5]),
-                "control": (1, [1, 2, 5]),
+                "control": (parts, [1, 2, 5]),
                 "update": (self.groups, [0, 1]),
             },
         )

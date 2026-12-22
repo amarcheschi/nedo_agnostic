@@ -12,6 +12,7 @@ section{background:#131c23;justify-content:center}footer{border-top:1px solid #3
 <section>
 <select id="layer" aria-label="Visible component"><option value="-1">All layers</option></select>
 <label><input type="checkbox" checked id="solid"> Solid</label>
+<label><input type="checkbox" checked id="smooth"> Smooth shading</label>
 <label><input type="checkbox" checked id="wire"> Wireframe</label>
 <label><input type="checkbox" checked id="body"> Body</label>
 <label><input type="checkbox" id="bodyWire"> Body wireframe</label>
@@ -40,18 +41,21 @@ function shader(type, source){
 shader(gl.VERTEX_SHADER,`#version 300 es
 layout(location=0) in vec3 position;
 layout(location=1) in float component;
+layout(location=2) in vec3 normal;
 uniform float selectedLayer;
 uniform vec3 center;
 uniform vec4 camera;
 uniform vec2 scale;
 uniform vec3 tint;
 uniform float radius;
-out vec3 viewPos, color;
+out vec3 viewPos, color, viewNormal;
 void main(){
   vec3 p=position-center;
   vec2 c=cos(camera.xy),s=sin(camera.xy);
   float z=s.x*p.x+c.x*p.z;
   viewPos=vec3(c.x*p.x-s.x*p.z,c.y*p.y-s.y*z,s.y*p.y+c.y*z);
+  float nz=s.x*normal.x+c.x*normal.z;
+  viewNormal=vec3(c.x*normal.x-s.x*normal.z,c.y*normal.y-s.y*nz,s.y*normal.y+c.y*nz);
   gl_Position=vec4(viewPos.xy*scale+camera.zw,-viewPos.z/(radius*12.),1.);
   if(selectedLayer>=0. && component!=selectedLayer) gl_Position=vec4(2.,2.,2.,1.);
   gl_PointSize=8.;
@@ -59,13 +63,14 @@ void main(){
 }`);
 shader(gl.FRAGMENT_SHADER,`#version 300 es
 precision highp float;
-in vec3 viewPos,color;
+in vec3 viewPos,color,viewNormal;
 uniform bool lit;
 out vec4 pixel;
 void main(){
   float light=1.;
   if(lit){
     vec3 n=normalize(cross(dFdx(viewPos),dFdy(viewPos)));
+    if(dot(viewNormal,viewNormal)>1e-10) n=normalize(viewNormal);
     light=.55+.45*abs(dot(n,normalize(vec3(-.3,.6,1.))));
   }
   pixel=vec4(color*light,1.);
@@ -113,7 +118,29 @@ function attribute(index,size,array,buffer){
   gl.enableVertexAttribArray(index); gl.vertexAttribPointer(index,size,gl.FLOAT,false,0,0);
 }
 attribute(1,1,groups,gl.createBuffer());
-const vertexBuffer=gl.createBuffer();
+const vertexBuffer=gl.createBuffer(), normalBuffer=gl.createBuffer();
+const normals=new Float32Array(groups.length*3);
+let normalsFrame=-1;
+function shadeCloth(p){
+  if(frame!==normalsFrame){
+    normals.fill(0);
+    for(let i=0;i<faces.length;i+=3){
+      const a=3*faces[i],b=3*faces[i+1],c=3*faces[i+2];
+      const ux=p[b]-p[a],uy=p[b+1]-p[a+1],uz=p[b+2]-p[a+2];
+      const vx=p[c]-p[a],vy=p[c+1]-p[a+1],vz=p[c+2]-p[a+2];
+      for(let j=i;j<i+3;j++){
+        const k=3*faces[j];
+        normals[k]+=uy*vz-uz*vy; normals[k+1]+=uz*vx-ux*vz; normals[k+2]+=ux*vy-uy*vx;
+      }
+    }
+    for(let k=0;k<normals.length;k+=3){
+      const len=Math.hypot(normals[k],normals[k+1],normals[k+2])||1;
+      normals[k]/=len; normals[k+1]/=len; normals[k+2]/=len;
+    }
+    attribute(2,3,normals,normalBuffer);
+    normalsFrame=frame;
+  }else gl.enableVertexAttribArray(2);
+}
 const setPoints = points => attribute(0,3,points,vertexBuffer);
 function style(color,lit){
   gl.uniform3fv(uniform('tint'),color); gl.uniform1i(uniform('lit'),lit);
@@ -145,7 +172,11 @@ function render(){
   }
   gl.uniform1f(uniform('selectedLayer'),Number($('layer').value));
   const p=slice(positions); setPoints(p); gl.enableVertexAttribArray(1);
-  if($('solid').checked) draw(surface,[-1,0,0]);
+  if($('solid').checked){
+    if($('smooth').checked) shadeCloth(p);
+    draw(surface,[-1,0,0]);
+    gl.disableVertexAttribArray(2);
+  }
   if($('wire').checked) draw(edges,$('solid').checked?[.09,.19,.25]:[.5,.9,1],true);
   gl.uniform1f(uniform('selectedLayer'),-1);
   gl.disableVertexAttribArray(1); gl.disable(gl.DEPTH_TEST);

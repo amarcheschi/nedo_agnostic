@@ -1,13 +1,13 @@
 // Adapted from zhojyu/nedo@7fdfb8c nedo/energy and solver/solver.py (Apache-2.0).
 struct Element { ids: vec4u, dm: mat3x3f, material: vec4f }
-@group(0) @binding(6) var<storage, read> elements: array<Element>;
+@group(0) @binding(6) var<storage, read_write> elements: array<Element>;
 @group(0) @binding(7) var<storage, read> incidence: array<u32>;
 @group(0) @binding(8) var<storage, read_write> corners: array<vec4f>;
 
 @compute @workgroup_size(64)
 fn predict(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if (i >= N) { return; }
+    if (i >= NC) { return; }
     nodes[i].start = nodes[i].x;
     let inertial = nodes[i].x + DAMPED_DT * nodes[i].v;
     nodes[i].inertial = inertial;
@@ -83,7 +83,7 @@ fn gradient(@builtin(global_invocation_id) id: vec3u) {
     let p = nodes[i];
     var g = p.mass * (p.x-p.inertial)/(DT*DT) + vec3f(0,GRAVITY*p.mass,0);
     for (var j = incidence[i]; j < incidence[i+1u]; j++) { g += corners[incidence[j]].xyz; }
-    if (FLOOR_ON && p.x.y < FLOOR_Y+0.002) {
+    if (FLOOR_ON && i < NC && p.x.y < FLOOR_Y+0.002) {
         let depth = FLOOR_Y+0.002-p.x.y;
         let load = 1000.0*depth*depth/0.002;
         let slip = vec3f(p.x.x-p.start.x,0,p.x.z-p.start.z);
@@ -96,7 +96,7 @@ fn gradient(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(64)
 fn finish(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if (i >= N) { return; }
+    if (i >= NC) { return; }
     nodes[i].prev_v = nodes[i].v;
     nodes[i].v = (nodes[i].x-nodes[i].start)/DT;
 }

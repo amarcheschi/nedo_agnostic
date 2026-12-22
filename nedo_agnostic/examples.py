@@ -14,6 +14,10 @@ ARCHIVE = "nedo-examples.zip"
 LIMIT = 400_000_000
 PRESETS = Path(__file__).with_name("presets")
 DIGESTS = {
+    "kick": {
+        "body.npz": "9b3c92d67833a3324faca80bc44f11fc3f5390cfbfd8fdbfdfc402e59bd19c2c",
+        "garment.npz": "2b7dff32894e45e54d465e12fd8b6922d655ee33b877fe4b142470fa39e13fb9",
+    },
     "ballet": {
         "body.npz": "85cb16490a6677d7341e264eeee35d931c367fbb22116a4f64c9aa90310fb416",
         "garment.npz": "a60c023a8e9d98f0f4205fc4d6d579e6006287758df7defc05d2fd8eb36f7328",

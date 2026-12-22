@@ -239,9 +239,12 @@ class Attachments:
             tri * self.barycentric[:, :, None] + basis * self.offsets[:, :, None]
         ).sum(1)
 
-    def install(self, gpu, body, code, pose_binding):
+    def install(self, gpu, body, code, pose_binding, cloth_count=None):
         n = len(gpu.state)
-        if self.cloth_ids.max() >= n or self.body_ids.max() >= body.positions.shape[1]:
+        if (
+            self.cloth_ids.max() >= (cloth_count or n)
+            or self.body_ids.max() >= body.positions.shape[1]
+        ):
             raise ValueError("Attachment vertex out of bounds")
         order = np.argsort(self.cloth_ids, kind="stable")
         rows = np.r_[
@@ -255,6 +258,9 @@ class Attachments:
         gpu.buffers.extend([gpu.upload(packed), gpu.upload(rows), gpu.scratch(n * 16)])
         src = (
             shader("attachment")
+            .replace(
+                "ANCHOR_POSITION", "nodes[NC+i].x" if cloth_count else "poses[i].after"
+            )
             .replace("BIND_ANCHORS", str(first))
             .replace("BIND_ROWS", str(first + 1))
             .replace("BIND_GOALS", str(first + 2))

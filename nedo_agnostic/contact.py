@@ -174,7 +174,7 @@ class Contacts:
                 np.add.at(out, ids, w * g[:, None])
         return out
 
-    def install(self, gpu, dt, dat=False):
+    def install(self, gpu, dt, dat=False, *, coupled=False, body_self=False):
         nf, ne, n = len(self.faces), len(self.edges), self.vt.shape[0]
         # One 64-lane workgroup refits 256 primitives and their parent boxes.
         count = nf + ne
@@ -197,7 +197,9 @@ class Contacts:
         constants = f"""
 const NF = {nf}u;
 const NE = {ne}u;
-const RADIUS: f32 = {self.radius};
+const CLOTH_RADIUS: f32 = {self.radius};
+const RADIUS: f32 = {max(self.radius, self.settings.body_radius) if coupled else self.radius};
+const BODY_SELF = {str(body_self).lower()};
 const DT: f32 = {dt};
 """
         commands = {

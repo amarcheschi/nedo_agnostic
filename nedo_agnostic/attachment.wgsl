@@ -4,6 +4,7 @@ struct Anchor { ids: vec4u, bary: vec4f, offset: vec4f }
 @group(0) @binding(BIND_ROWS) var<storage,read> rows: array<u32>;
 @group(0) @binding(BIND_GOALS) var<storage,read_write> goals: array<vec4f>;
 
+fn anchor_position(i:u32) -> vec3f { return ANCHOR_POSITION; }
 fn unit(v: vec3f) -> vec3f { return v/max(length(v),1e-12); }
 
 @compute @workgroup_size(64)
@@ -14,9 +15,9 @@ fn attachment_targets(@builtin(global_invocation_id) id:vec3u) {
     var total = vec3f(0);
     for (var j = rows[i]; j < rows[i+1u]; j++) {
         let anchor = anchors[j];
-        let u = poses[anchor.ids.x].after;
-        let v = poses[anchor.ids.y].after;
-        let r = poses[anchor.ids.z].after;
+        let u = anchor_position(anchor.ids.x);
+        let v = anchor_position(anchor.ids.y);
+        let r = anchor_position(anchor.ids.z);
         let tangent = unit(v-u);
         let normal = unit(cross(tangent,r-u));
         let local = mat3x3f(tangent,cross(normal,tangent),normal);

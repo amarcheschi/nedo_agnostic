@@ -9,6 +9,7 @@ import yaml
 
 from . import Solver, beam, cloth
 from .body import moving_platform
+from .coupled import DeformableBody
 from .examples import DIGESTS, PRESETS, prepare_example
 from .gpu import device_for
 from .mesh import panels, two_sheets
@@ -58,6 +59,11 @@ def main(argv=None):
         "--example",
         choices=sorted(DIGESTS),
         help="Run an original NeDO garment with its prescribed motion",
+    )
+    parser.add_argument(
+        "--coupled",
+        action="store_true",
+        help="Solve animated cloth and body together with joint DAT",
     )
     parser.add_argument(
         "--download",
@@ -165,6 +171,11 @@ def main(argv=None):
         args.config = PRESETS / f"{args.example}.yaml"
     try:
         plan, settings = configure(args)
+        coupling = None
+        if args.coupled or plan.get("deformable_body") is not None:
+            coupling = DeformableBody(**plan.get("deformable_body", {}))
+            if not args.dat:
+                raise ValueError("Coupled bodies require --dat")
     except (TypeError, KeyError, ValueError, OSError, yaml.YAMLError) as exc:
         parser.error(str(exc))
     if (
@@ -264,7 +275,10 @@ def main(argv=None):
         mesh.solid or not np.isfinite(args.contact_radius) or args.contact_radius <= 0
     ):
         parser.error("Self-collision needs a triangle mesh and positive finite radius")
+    if coupling and (not body or mesh.solid):
+        parser.error("Coupled motion requires cloth and an animated body")
     options = {
+        "coupling": coupling,
         "self_collision": contact,
         "contact_radius": args.contact_radius,
         "weights": args.weights,
@@ -291,13 +305,18 @@ def main(argv=None):
     max_error = 0.0
     backend = solver.gpu.device.adapter.summary if solver.gpu else "NumPy CPU"
     print(f"{backend}: {len(mesh.rest)} vertices, {args.steps} steps", flush=True)
-    frames = [solver.positions()]
+    if coupling:
+        print(
+            f"Coupled body: {body.positions.shape[1]} vertices, {coupling.regularization} regularization",
+            flush=True,
+        )
+    frames = [solver.positions(include_body=True)]
     steps = np.append(np.arange(0, args.steps, args.stride), args.steps)
     elapsed = 0.0
     for count in np.diff(steps):
         started = time.perf_counter()
         solver.step(int(count))
-        frames.append(solver.positions())
+        frames.append(solver.positions(include_body=True))
         # Frame download synchronizes submitted work; exclude optional CPU comparisons.
         elapsed += time.perf_counter() - started
         if reference:
@@ -310,6 +329,23 @@ def main(argv=None):
     )
     if solver.gpu:
         print(f"WebGPU solver buffers: {buffer_bytes / 2**20:.2f} MiB")
+    extra = {}
+    if coupling:
+        poses = [x[len(mesh.rest) :] for x in frames]
+        frames = [x[: len(mesh.rest)] for x in frames]
+        targets = [body.pose(step, solver.dt) for step in steps]
+        max_delta = max(
+            np.linalg.norm(x - y, axis=1).max()
+            for x, y in zip(poses, targets, strict=True)
+        )
+        print(
+            f"Maximum saved body displacement from animation: {1000 * max_delta:.4f} mm"
+        )
+        extra["body_targets"] = targets
+    elif body:
+        poses = [body.pose(step, solver.dt) for step in steps]
+    else:
+        poses = np.empty((len(frames), 0, 3), "f")
     if args.scene == "impact":
         minimum = min(frame[~mesh.pinned, 1].min() for frame in frames)
         print(f"Lowest saved patch height above base: {minimum * 1000:.4f} mm")
@@ -323,12 +359,6 @@ def main(argv=None):
         print(f"Maximum vertex error vs CPU: {max_error:.6g} m")
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "rollout.npz"
-    poses = (
-        [body.pose(step, solver.dt) for step in steps]
-        if body
-        else np.empty((len(frames), 0, 3), "f")
-    )
-    extra = {}
     if motion is not None:
         ids = np.flatnonzero(mesh.pinned)
         pin_targets = np.stack([motion(int(step)) for step in steps])
@@ -365,6 +395,7 @@ def main(argv=None):
                 "solver_buffer_bytes": buffer_bytes,
                 "scene_parameters": plan.get("scene"),
                 "example": args.example,
+                "deformable_body": vars(coupling) if coupling else None,
                 "iterations": args.iterations,
                 "dat": args.dat,
                 "contact_settings": vars(settings),

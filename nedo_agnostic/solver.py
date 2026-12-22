@@ -1,6 +1,7 @@
 """Adaptive time stepping adapted from zhojyu/nedo@7fdfb8c (Apache-2.0)."""
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -33,6 +34,7 @@ class Solver:
         body=None,
         attachments=None,
         pin_motion=None,
+        coupling=None,
     ):
         if (
             not np.isfinite([dt, damping, gravity, floor or 0]).all()
@@ -63,16 +65,29 @@ class Solver:
         self.iterations = iterations
         self.gravity = float(gravity)
         self.floor = floor
+        self.coupling = coupling
+        nc = len(mesh.rest)
+        if coupling:
+            if not dat or body is None:
+                raise ValueError("Coupled bodies require DAT and a body")
+            settings = replace(
+                settings,
+                query_radius=settings.query_radius * coupling.query_radius_scale,
+            )
+            mesh = coupling.combine(mesh, body)
         self.contacts = (
             Contacts(mesh, contact_radius, settings) if self_collision or dat else None
         )
         weights = load_weights(weights)
-        x = np.array(mesh.rest if positions is None else positions, "f")
-        if x.shape != mesh.rest.shape or not np.isfinite(x).all():
+        x = np.array(self.mesh.rest if positions is None else positions, "f")
+        if x.shape != self.mesh.rest.shape or not np.isfinite(x).all():
             raise ValueError("Invalid initial positions")
         v = np.zeros_like(x) if velocities is None else np.array(velocities, "f")
         if v.shape != x.shape or not np.isfinite(v).all():
             raise ValueError("Invalid initial velocities")
+        if coupling:
+            x = np.vstack((x, body.positions[0]))
+            v = np.vstack((v, np.zeros_like(body.positions[0])))
         v[mesh.pinned] = 0
         self.gpu = None
         if backend == "cpu":
@@ -81,7 +96,13 @@ class Solver:
             self.v = self.prev_v = v
         elif backend == "webgpu":
             gpu = self.gpu = Compute(
-                device or device_for(), weights, mesh.graph, mesh.pinned, x, mesh.mass
+                device or device_for(),
+                weights,
+                mesh.graph,
+                mesh.pinned,
+                x,
+                mesh.mass,
+                nc,
             )
             if velocities is not None:
                 gpu.state[:, 4:6, :3] = v[:, None, :]
@@ -101,8 +122,9 @@ const GRAVITY: f32 = {self.gravity};
 const FLOOR_ON = {str(floor is not None).lower()};
 const FLOOR_Y: f32 = {float(floor or 0)};
 """
+            physics = gpu.source + constants + shader("physics")
             gpu.add(
-                gpu.source + constants + shader("physics"),
+                physics,
                 {
                     "predict": (gpu.groups, [0]),
                     "elasticity": ((len(elements) + 63) // 64, [0, 6, 8]),
@@ -110,14 +132,36 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                     "finish": (gpu.groups, [0]),
                 },
             )
-            contacts = self.contacts.install(gpu, self.dt, dat) if self.contacts else []
+            contacts = (
+                self.contacts.install(
+                    gpu,
+                    self.dt,
+                    dat,
+                    coupled=bool(coupling),
+                    body_self=bool(coupling and coupling.self_contact),
+                )
+                if self.contacts
+                else []
+            )
             prepare = ["predict"]
             network = gpu.network
             if dat:
                 project = ["dat_refit", "dat_pairs"]
-                prepare += ["dat_predict", *project, "dat_accept_prediction"]
+                if not coupling:
+                    prepare += ["dat_predict", *project, "dat_accept_prediction"]
                 network = [*network[:-1], "dat_propose", *project, "dat_accept_update"]
-            if body is not None:
+            if coupling:
+                self.pose_buffer = coupling.install(
+                    gpu,
+                    physics,
+                    self.mesh,
+                    body,
+                    attachments,
+                    prepare,
+                    contacts,
+                    project,
+                )
+            elif body is not None:
                 self.pose_buffer = body.install(gpu, self.dt, attachments, settings)
                 prepare.append("body_query")
                 contacts.append("body_gradient")
@@ -187,10 +231,10 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 self._cpu_step()
             self.step_index += 1
 
-    def positions(self):
+    def positions(self, *, include_body=False):
         x = self.gpu.read()[:, 0, :3] if self.gpu else self.x
         if not np.isfinite(x).all():
             raise FloatingPointError(
                 "Non-finite simulation; check material parameters and timestep"
             )
-        return x.copy()
+        return (x if include_body else x[: len(self.mesh.rest)]).copy()

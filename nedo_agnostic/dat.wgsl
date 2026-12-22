@@ -16,7 +16,7 @@ fn dat_predict(@builtin(global_invocation_id) id:vec3u) {
 fn dat_propose(@builtin(global_invocation_id) id:vec3u) {
     let i = id.x;
     if (i >= N) { return; }
-    let dx = exp(history.log_scale)*nodes[i].direction;
+    let dx = exp(history[part(i)].log_scale)*nodes[i].direction;
     nodes[i].direction = select(dx,vec3f(0),nodes[i].pinned != 0.0);
     nodes[i].prev_g = nodes[i].g;
 }
@@ -100,6 +100,6 @@ fn dat_accept_prediction(@builtin(global_invocation_id) id:vec3u) {
 
 @compute @workgroup_size(64)
 fn dat_accept_update(@builtin(global_invocation_id) id:vec3u) {
-    if (id.x == 0u) { history.log_scale = min(history.log_scale,vec3f(log(MAX_STEP))); }
+    if (id.x < arrayLength(&history)) { history[id.x].log_scale = min(history[id.x].log_scale,vec3f(log(MAX_STEP))); }
     if (id.x < N) { nodes[id.x].prev_dx = accept_motion(id.x); }
 }

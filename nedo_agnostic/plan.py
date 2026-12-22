@@ -1,4 +1,4 @@
-"""Prescribed garment plans, adapted from zhojyu/nedo@7fdfb8c infer.py (Apache-2.0)."""
+"""Garment plans, adapted from zhojyu/nedo@7fdfb8c infer.py (Apache-2.0)."""
 
 import math
 from dataclasses import dataclass
@@ -63,9 +63,9 @@ def load_plan(path):
         scene and scene["type"] == "cloth_sphere"
     ):
         raise ValueError("Missing garment sequence")
-    if plan.get("deformable_body") or plan.get("joint_body"):
+    if plan.get("joint_body") is not None:
         raise ValueError(
-            "Only prescribed motion is supported, not coupled body deformation"
+            "joint_body is not supported; use deformable_body for animated membranes"
         )
     base = _read(path.parent / plan["base_config"]) if "base_config" in plan else {}
     for section in ("material", "physics", "solver"):
@@ -128,7 +128,7 @@ def configure(args):
     if args.iterations is None:
         args.iterations = solver.get("iterations", 30 if args.config else 15)
     if args.dat is None:
-        args.dat = solver.get("dat", bool(args.config))
+        args.dat = solver.get("dat", bool(args.config) or args.coupled)
     if args.contact_radius is None:
         args.contact_radius = p.get("cloth_contact_radius", 0.002)
     friction = material.get("friction", 0.6)

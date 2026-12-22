@@ -104,6 +104,7 @@ fn query_pairs(id:vec3u) {
                 for (var j=max(leaf*4u,first); j<min(end,leaf*4u+4u); j++) {
                     if (!overlap(q,boxes[j]) || excluded(id.x,j)) { continue; }
                     let rhs=prim[j];
+                    if (!BODY_SELF && query.x>=NC && rhs.x>=NC) { continue; }
                     let x=nodes[query.x].x; let y=nodes[rhs.x].x; let z=nodes[rhs.y].x;
                     if (ee) {
                         process_pair(vec4u(query.xy,rhs.xy),edge_weights(x,nodes[query.y].x,y,z),true);
