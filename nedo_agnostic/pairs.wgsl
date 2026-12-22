@@ -22,6 +22,8 @@ fn overlap(q: Bounds, box: Bounds) -> bool {
 const LEVEL4 = NF + NE;
 const LEVEL32 = LEVEL4 + (LEVEL4+3u)/4u;
 const LEVEL256 = LEVEL32 + (LEVEL4+31u)/32u;
+const LEVEL2048 = LEVEL256 + (LEVEL4+255u)/256u;
+const LEVEL16384 = LEVEL2048 + (LEVEL4+2047u)/2048u;
 var<workgroup> leaves: array<Bounds,64>;
 var<workgroup> branches: array<Bounds,8>;
 
@@ -30,7 +32,6 @@ fn merge_bounds(a: Bounds, b: Bounds) -> Bounds {
 }
 
 fn refit_tile(k: u32) {
-    let lane = k % 64u;
     let first = k*4u;
     let empty = Bounds(vec3f(1e38),vec3f(-1e38));
     var box = empty;
@@ -40,6 +41,21 @@ fn refit_tile(k: u32) {
         box = merge_bounds(box,bb);
     }
     if (first<LEVEL4) { boxes[LEVEL4+k] = box; }
+    reduce_tile(k,box,(LEVEL4+3u)/4u,LEVEL32,LEVEL256);
+}
+
+// A second dispatch is needed before we can merge boxes from different workgroups.
+@compute @workgroup_size(64)
+fn refit_upper(@builtin(global_invocation_id) id: vec3u) {
+    let count = (LEVEL4+255u)/256u;
+    var box = Bounds(vec3f(1e38),vec3f(-1e38));
+    if (id.x<count) { box = boxes[LEVEL256+id.x]; }
+    reduce_tile(id.x,box,count,LEVEL2048,LEVEL16384);
+}
+
+fn reduce_tile(k:u32, box:Bounds, count:u32, parent:u32, top:u32) {
+    let lane = k % 64u;
+    let empty = Bounds(vec3f(1e38),vec3f(-1e38));
     leaves[lane] = box;
     workgroupBarrier();
     if (lane<8u) {
@@ -47,13 +63,13 @@ fn refit_tile(k: u32) {
         for (var i=0u; i<8u; i++) { branch = merge_bounds(branch,leaves[lane*8u+i]); }
         branches[lane] = branch;
         let idx = (k/64u)*8u+lane;
-        if (idx*32u<LEVEL4) { boxes[LEVEL32+idx] = branch; }
+        if (idx*8u<count) { boxes[parent+idx] = branch; }
     }
     workgroupBarrier();
-    if (lane==0u && first<LEVEL4) {
+    if (lane==0u && k<count) {
         var root = empty;
         for (var i=0u; i<8u; i++) { root = merge_bounds(root,branches[i]); }
-        boxes[LEVEL256+k/64u] = root;
+        boxes[top+k/64u] = root;
     }
 }
 
@@ -93,6 +109,21 @@ fn query_pairs(id:vec3u) {
         limit=NF+NE;
     }
     let q=bounds(query);
+    if (!UPPER) {
+        query_range(id.x,ee,query,q,first,limit);
+        return;
+    }
+    for (var tile=first/16384u; tile*16384u<limit; tile++) {
+        if (!overlap(q,boxes[LEVEL16384+tile])) { continue; }
+        let end=min(limit,(tile+1u)*16384u);
+        for (var block=max(tile*8u,first/2048u); block*2048u<end; block++) {
+            if (!overlap(q,boxes[LEVEL2048+block])) { continue; }
+            query_range(id.x,ee,query,q,max(first,block*2048u),min(end,(block+1u)*2048u));
+        }
+    }
+}
+
+fn query_range(row:u32, ee:bool, query:vec4u, q:Bounds, first:u32, limit:u32) {
     for (var root=first/256u; root*256u<limit; root++) {
         if (!overlap(q,boxes[LEVEL256+root])) { continue; }
         let stop=min(limit,(root+1u)*256u);
@@ -102,7 +133,7 @@ fn query_pairs(id:vec3u) {
             for (var leaf=max(branch*8u,first/4u); leaf*4u<end; leaf++) {
                 if (!overlap(q,boxes[LEVEL4+leaf])) { continue; }
                 for (var j=max(leaf*4u,first); j<min(end,leaf*4u+4u); j++) {
-                    if (!overlap(q,boxes[j]) || excluded(id.x,j)) { continue; }
+                    if (!overlap(q,boxes[j]) || excluded(row,j)) { continue; }
                     let rhs=prim[j];
                     if (!BODY_SELF && query.x>=NC && rhs.x>=NC) { continue; }
                     let x=nodes[query.x].x; let y=nodes[rhs.x].x; let z=nodes[rhs.y].x;

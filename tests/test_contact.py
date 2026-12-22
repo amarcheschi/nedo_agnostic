@@ -25,7 +25,8 @@ class TestContacts(unittest.TestCase):
         gpu = solver.gpu
         gpu.state[:, 7, :3] = start
         gpu.device.queue.write_buffer(gpu.buffers[0], 0, gpu.state)
-        gpu.run(["refit", "contacts", "apply_contact"])
+        commands = solver.commands
+        gpu.run(commands[commands.index("refit") : commands.index("apply_contact") + 1])
         actual = gpu.read()[:, 1, :3]
         np.testing.assert_allclose(actual, ref, rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(actual.sum(0), 0, atol=1e-5)
@@ -42,6 +43,33 @@ class TestContacts(unittest.TestCase):
         )
         force = self.check_gradient(m)
         self.assertGreater(force[count:, 1].max() - force[count:, 1].min(), 0.001)
+
+    def test_upper_bounds_contact_and_swept_refit(self):
+        # More than 4096 primitives; the face/edge split is inside a 2048 block.
+        base = cloth(30)
+        patch = cloth(2)
+        m = Mesh(
+            np.vstack((base.rest, patch.rest + np.array([1.09, 0.001, 1.09], "f"))),
+            np.vstack((base.elements, patch.elements + len(base.rest))),
+        )
+        force = self.check_gradient(m)
+        self.assertTrue((force[-4:, 1] < 0).all())
+
+        # Shift the whole scene away from the origin, then cross the base in
+        # one proposal. Static or uninitialized upper bounds would miss it.
+        solver = Solver(m, device=self.device, dat=True, iterations=1)
+        gpu = solver.gpu
+        gpu.state[:, 0, 1] = 1.0
+        gpu.state[-4:, 0, 1] = 1.004
+        gpu.state[-4:, 8, 1] = -0.008
+        gpu.device.queue.write_buffer(gpu.buffers[0], 0, gpu.state)
+        commands = solver.commands
+        first = commands.index("dat_refit")
+        last = commands.index("dat_accept_prediction")
+        self.assertIn("refit_upper", commands[first:last])
+        gpu.run(commands[first : last + 1])
+        height = gpu.read()[-4:, 0, 1]
+        self.assertTrue(((height > 1.0) & (height < 1.004)).all())
 
     def test_vertex_triangle_and_friction(self):
         m = Mesh(

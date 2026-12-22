@@ -178,7 +178,10 @@ class Contacts:
         nf, ne, n = len(self.faces), len(self.edges), self.vt.shape[0]
         # One 64-lane workgroup refits 256 primitives and their parent boxes.
         count = nf + ne
-        boxes = sum((count + size - 1) // size for size in (1, 4, 32, 256))
+        # Avoid an extra refit dispatch for small scenes.
+        upper = count > 4096
+        levels = (1, 4, 32, 256) + ((2048, 16384) if upper else ())
+        boxes = sum((count + size - 1) // size for size in levels)
         primitives = np.zeros((nf + ne, 4), "u4")
         primitives[:nf, :3] = self.faces
         primitives[nf:, :3] = self.edges[:, [0, 1, 1]]
@@ -195,6 +198,7 @@ class Contacts:
             ]
         )
         constants = f"""
+const UPPER = {str(upper).lower()};
 const NF = {nf}u;
 const NE = {ne}u;
 const CLOTH_RADIUS: f32 = {self.radius};
@@ -204,9 +208,15 @@ const DT: f32 = {dt};
 """
         commands = {
             "refit": (max(gpu.groups, (count + 255) // 256), [0, 9, 10, 11]),
-            "contacts": ((n + ne + 63) // 64, [0, 9, 10, 11, 12]),
-            "apply_contact": (gpu.groups, [0, 11]),
         }
+        if upper:
+            commands["refit_upper"] = ((count + 16383) // 16384, [10])
+        commands.update(
+            {
+                "contacts": ((n + ne + 63) // 64, [0, 9, 10, 11, 12]),
+                "apply_contact": (gpu.groups, [0, 11]),
+            }
+        )
         source = (
             gpu.source
             + self.settings.constants

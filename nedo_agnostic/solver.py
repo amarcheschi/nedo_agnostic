@@ -146,7 +146,10 @@ const FLOOR_Y: f32 = {float(floor or 0)};
             prepare = ["predict"]
             network = gpu.network
             if dat:
-                project = ["dat_refit", "dat_pairs"]
+                project = ["dat_refit"]
+                if "refit_upper" in contacts:
+                    project.append("refit_upper")
+                project.append("dat_pairs")
                 if not coupling:
                     prepare += ["dat_predict", *project, "dat_accept_prediction"]
                 network = [*network[:-1], "dat_propose", *project, "dat_accept_update"]
