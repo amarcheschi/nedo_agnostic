@@ -4,17 +4,15 @@ Import a `rollout.npz` or simulate your own garment on a WebGPU adapter. The add
 
 ## Install the extension (Blender 4.2 or newer)
 
-1. Download `nedo_physics.zip` from the [latest GitHub Release](../../releases/latest) (or build it locally by running `python blender/package.py` from the repository root). **Do not install the whole repository ZIP.**
-2. In Blender, open **Edit → Preferences → Add-ons → ▾ → Install from Disk**, select `nedo_physics.zip` without unzipping it, and enable **NeDO Physics**.
+1. Download the ZIP for your platform (`nedo_physics-windows-x64.zip`, `nedo_physics-macos-arm64.zip`, or `nedo_physics-linux-x64.zip`) from the [latest GitHub Release](../../releases/latest). **Do not install the whole repository ZIP.**
+2. In Blender, open **Edit → Preferences → Add-ons → ▾ → Install from Disk**, select the downloaded ZIP without unzipping it, and enable **NeDO Physics**. All Python dependencies (`nedo_agnostic`, `wgpu`, `scipy`, `PyYAML`, `trimesh`) are bundled inside — no separate Python environment is needed.
 3. Save the `.blend` so `//nedo_cache/` points to a directory next to it, or choose an absolute cache directory. In Object Mode, hover over the 3D Viewport and press **N → NeDO**.
 
 ### Quick test: verify the extension works
 
-Before testing a bake, make sure you have set up the solver Python environment below and selected it in **Preferences → Add-ons → NeDO Physics → Solver Python**.
-
 1. In Blender's **N → NeDO** sidebar, click **List GPUs** and confirm your WebGPU adapter appears. Set **Adapter** to its index (e.g. `0`), or leave `-1` for automatic selection.
 2. Run a quick pin-and-drop bake following **Bake a first garment** below (a subdivided plane with two pinned corners, frames 1–12 at 30 fps, **Self contact** Off).
-3. You can also test the CLI directly from a terminal (without Blender) to verify WebGPU simulation works:
+3. You can also test the CLI directly from a terminal (without Blender) if you have a local Python environment:
    ```powershell
    .\.venv\Scripts\python.exe -I -m nedo_agnostic --scene cloth --steps 30 --stride 2 --output outputs/test_cloth
    ```
@@ -22,9 +20,9 @@ Before testing a bake, make sure you have set up the solver Python environment b
 
 The importer converts Y-up metres to Blender's Z-up scene units and interpolates the saved `times` at the scene FPS, starting at the scene start frame. Reimport if you change the FPS. The last pose is held if the last interval is shorter than one frame. NPZ imports reconstruct triangle surfaces, not UVs, materials or a rig.
 
-## Enable baking on Windows
+## Optional: use a custom external Python (developers only)
 
-Run these commands **in this branch's repository folder**, not in Blender's Python console. Use a 64-bit Python 3.10+ with a supported `wgpu` wheel. If you have a suitable virtual environment, reuse it and skip the first command.
+The release ZIPs work out of the box using Blender's own Python (leave **Solver Python** blank). If you are building from source without bundled wheels or want to use a separate environment, run these commands **in this branch's repository folder** with a 64-bit Python 3.10+:
 
 ```powershell
 python -m venv .venv
