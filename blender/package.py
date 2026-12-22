@@ -14,7 +14,16 @@ def build(wheels_dir: Path | None = None, output: Path | None = None):
     manifest_text = (source / "blender_manifest.toml").read_text(encoding="utf8")
     if wheel_files:
         wheel_lines = ",\n".join(f'  "./wheels/{w.name}"' for w in wheel_files)
-        manifest_text = manifest_text.rstrip() + f"\n\nwheels = [\n{wheel_lines},\n]\n"
+        wheels_entry = f"wheels = [\n{wheel_lines},\n]\n"
+        # TOML tables (e.g. [permissions]) apply to every following key, so
+        # insert `wheels` before the first table header to keep it top-level.
+        lines = manifest_text.splitlines(keepends=True)
+        insert_at = next(
+            (i for i, line in enumerate(lines) if line.lstrip().startswith("[")),
+            len(lines),
+        )
+        lines.insert(insert_at, "\n" + wheels_entry)
+        manifest_text = "".join(lines)
 
     with ZipFile(target, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("blender_manifest.toml", manifest_text)

@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           for spec in \
-            "macos-arm64|macosx_12_0_arm64" \
+            "macos-arm64|macosx_12_0_arm64 macosx_14_0_arm64" \
             "windows-x64|win_amd64" \
             "linux-x64|manylinux_2_28_x86_64 manylinux2014_x86_64"; do
             IFS='|' read -r platform platforms <<< "$spec"
@@ -40,10 +40,13 @@ jobs:
             cp wheels_all/*.whl build_wheels/
             platform_args=()
             for tag in $platforms; do platform_args+=(--platform "$tag"); done
-            python -m pip download --only-binary=:all: \
-              "${platform_args[@]}" --python-version 3.11 \
-              --implementation cp --abi cp311 \
-              --dest build_wheels -r requirements.txt
+            # Blender 4.2-5.0 embed Python 3.11; Blender 5.1+ embed Python 3.13.
+            for abi in cp311 cp313; do
+              python -m pip download --only-binary=:all: \
+                "${platform_args[@]}" --python-version "${abi#cp}" \
+                --implementation cp --abi "$abi" \
+                --dest build_wheels -r requirements.txt
+            done
             python blender/package.py \
               --wheels-dir build_wheels \
               --output "dist/nedo_physics-${platform}.zip"
