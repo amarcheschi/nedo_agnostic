@@ -53,48 +53,103 @@ fn rms(@builtin(local_invocation_index) c: u32, @builtin(workgroup_id) group: ve
 fn silu(x: f32) -> f32 { return x / (1.0 + exp(-x)); }
 
 // Abramowitz & Stegun 7.1.26 for erf(x / sqrt(2)); WGSL lacks erf.
-fn gelu(x: f32) -> f32 {
-    let t = 1.0 / (1.0 + 0.23164189 * abs(x));
-    let p = ((((1.061405429*t - 1.453152027)*t + 1.421413741)*t - 0.284496736)*t + 0.254829592)*t;
-    return 0.5 * x * (1.0 + sign(x) * (1.0 - p * exp(-0.5*x*x)));
+fn gelu(x: vec4f) -> vec4f {
+    let t = vec4f(1) / (vec4f(1) + 0.23164189 * abs(x));
+    let p = ((((1.061405429*t - vec4f(1.453152027))*t + vec4f(1.421413741))*t - vec4f(0.284496736))*t + vec4f(0.254829592))*t;
+    return 0.5 * x * (vec4f(1) + sign(x) * (vec4f(1) - p * exp(-0.5*x*x)));
 }
 
-// Every lane owns one feature channel. Read from a, publish to b.
-fn linear(c: u32, base: u32, width: u32) -> f32 {
-    var v = w[base + 96u*width + c];
-    for (var k = 0u; k < 96u; k++) { v += a[k] * w[base + k*width + c]; }
+// A lane owns one output channel for four independent vertices. Keep the
+// feature dimension contiguous across lanes and broadcast each weight once.
+var<workgroup> features: array<vec4f, 96>;
+var<workgroup> values: array<vec4f, 96>;
+var<workgroup> expanded: array<vec4f, 384>;
+
+fn linear4(c: u32, base: u32, width: u32) -> vec4f {
+    var v = vec4f(w[base + 96u*width + c]);
+    for (var k = 0u; k < 96u; k++) { v += features[k] * w[base + k*width + c]; }
     return v;
 }
 
-fn layer_norm(c: u32, base: u32, value: f32) -> f32 {
-    b[c] = value;
+fn layer_norm(c: u32, base: u32, value: vec4f) -> vec4f {
+    values[c] = value;
     workgroupBarrier();
-    var mean = 0.0;
-    for (var k = 0u; k < 96u; k++) { mean += b[k]; }
+    var mean = vec4f(0);
+    for (var k = 0u; k < 96u; k++) { mean += values[k]; }
     mean /= 96.0;
-    var variance = 0.0;
+    var variance = vec4f(0);
     for (var k = 0u; k < 96u; k++) {
-        let delta = b[k] - mean;
+        let delta = values[k] - mean;
         variance += delta*delta;
     }
     workgroupBarrier();
-    return (value - mean) * inverseSqrt(variance/96.0 + 1e-5) * w[base+c] + w[base+96u+c];
+    return (value - mean) * inverseSqrt(variance/96.0 + 1e-5) * w[base+c] + vec4f(w[base+96u+c]);
 }
 
-@compute @workgroup_size(96)
-fn encode(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) c: u32) {
-    let i = group.x;
-    let inputs = array<vec3f, 3>(nodes[i].g/history[part(i)].rms, nodes[i].prev_g/history[part(i)].rms,
-                                 nodes[i].prev_dx / exp(history[part(i)].log_scale));
+fn input_channel(i:u32, c:u32) -> f32 {
+    let h = history[part(i)];
+    let inputs = array<vec3f, 3>(nodes[i].g/h.rms, nodes[i].prev_g/h.rms,
+                                 nodes[i].prev_dx / exp(h.log_scale));
     var val = w[input_encoder_0 + 864u + c];
     for (var k = 0u; k < 9u; k++) {
         let f = clamp(inputs[k/3u][k%3u], -100.0, 100.0);
         val += 10.0 * tanh(0.1*f) * w[input_encoder_0 + 96u*k + c];
     }
-    a[c] = silu(val);
+    return silu(val);
+}
+
+@compute @workgroup_size(96)
+fn encode(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) c: u32) {
+    let i = group.x*4u;
+    // Pad the final tile by repeating a valid row; only real rows are written.
+    features[c] = vec4f(input_channel(i,c), input_channel(min(i+1u,N-1u),c),
+                        input_channel(min(i+2u,N-1u),c), input_channel(min(i+3u,N-1u),c));
     workgroupBarrier();
-    let x = linear(c, input_encoder_2, 96u);
-    encoded[i*96u+c] = vec2f(x, layer_norm(c, blocks_0_norm1, x));
+    let x = linear4(c, input_encoder_2, 96u);
+    let norm = layer_norm(c, blocks_0_norm1, x);
+    for (var j = 0u; j < min(4u,N-i); j++) {
+        encoded[(i+j)*96u+c] = vec2f(x[j],norm[j]);
+    }
+}
+
+fn gather(i:u32, c:u32) -> f32 {
+    var sum = 0.0;
+    for (var j = graph[i]; j < graph[i+1u]; j++) { sum += encoded[graph[j]*96u+c].y; }
+    return sum / f32(graph[i+1u] - graph[i]);
+}
+
+@compute @workgroup_size(96)
+fn propagate(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) c: u32) {
+    let i = group.x*4u;
+    let i1 = min(i+1u,N-1u); let i2 = min(i+2u,N-1u); let i3 = min(i+3u,N-1u);
+    features[c] = vec4f(gather(i,c),gather(i1,c),gather(i2,c),gather(i3,c));
+    workgroupBarrier();
+    let skip = vec4f(encoded[i*96u+c].x,encoded[i1*96u+c].x,
+                     encoded[i2*96u+c].x,encoded[i3*96u+c].x);
+    let residual = skip + linear4(c, blocks_0_projection, 96u);
+    features[c] = layer_norm(c, blocks_0_norm2, residual);
+    workgroupBarrier();
+    for (var j = c; j < 384u; j += 96u) { expanded[j] = gelu(linear4(j, blocks_0_mlp_0, 384u)); }
+    workgroupBarrier();
+    var y = vec4f(w[blocks_0_mlp_2 + 384u*96u + c]);
+    for (var k = 0u; k < 384u; k++) { y += expanded[k] * w[blocks_0_mlp_2 + k*96u+c]; }
+    let h = layer_norm(c, output_norm, residual + y);
+    for (var j = 0u; j < min(4u,N-i); j++) { hidden[(i+j)*96u+c] = h[j]; }
+    features[c] = h;
+    workgroupBarrier();
+    let d = linear4(c, direction_head_0, 96u);
+    workgroupBarrier();
+    features[c] = d / (vec4f(1) + exp(-d));
+    workgroupBarrier();
+    if (c < 3u) { values[c] = tanh(linear4(c, direction_head_2, 3u)); }
+    workgroupBarrier();
+    if (c < min(4u,N-i)) { nodes[i+c].direction = vec3f(values[0][c],values[1][c],values[2][c]); }
+}
+
+fn linear(c: u32, base: u32, width: u32) -> f32 {
+    var v = w[base + 96u*width + c];
+    for (var k = 0u; k < 96u; k++) { v += a[k] * w[base + k*width + c]; }
+    return v;
 }
 
 fn head(c: u32, first: u32, second: u32) -> vec3f {
@@ -105,28 +160,6 @@ fn head(c: u32, first: u32, second: u32) -> vec3f {
     if (c < 3u) { b[c] = linear(c, second, 3u); }
     workgroupBarrier();
     return vec3f(b[0], b[1], b[2]);
-}
-
-@compute @workgroup_size(96)
-fn propagate(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) c: u32) {
-    let i = group.x;
-    var sum = 0.0;
-    for (var j = graph[i]; j < graph[i+1u]; j++) { sum += encoded[graph[j]*96u+c].y; }
-    a[c] = sum / f32(graph[i+1u] - graph[i]);
-    workgroupBarrier();
-    let residual = encoded[i*96u+c].x + linear(c, blocks_0_projection, 96u);
-    a[c] = layer_norm(c, blocks_0_norm2, residual);
-    workgroupBarrier();
-    for (var j = c; j < 384u; j += 96u) { wide[j] = gelu(linear(j, blocks_0_mlp_0, 384u)); }
-    workgroupBarrier();
-    var y = w[blocks_0_mlp_2 + 384u*96u + c];
-    for (var k = 0u; k < 384u; k++) { y += wide[k] * w[blocks_0_mlp_2 + k*96u+c]; }
-    let h = layer_norm(c, output_norm, residual + y);
-    hidden[i*96u+c] = h;
-    a[c] = h;
-    workgroupBarrier();
-    let direction = head(c, direction_head_0, direction_head_2);
-    if (c == 0u) { nodes[i].direction = tanh(direction); }
 }
 
 @compute @workgroup_size(96)

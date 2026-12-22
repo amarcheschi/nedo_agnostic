@@ -35,6 +35,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Portable NeDO inference (static or moving pins, optional ground and discrete cloth contact)"
     )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Report GPU time shares by kernel (adds synchronization overhead)",
+    )
     parser.add_argument("--list-adapters", action="store_true")
     parser.add_argument("--adapter", type=int, help="Index from --list-adapters")
     parser.add_argument("--backend", choices=["webgpu", "cpu"], default="webgpu")
@@ -187,11 +192,19 @@ def main(argv=None):
         parser.error("iterations and stride must be positive integers")
     physics = plan.get("physics", {})
     device = None
+    adapter = None
+    if args.profile and args.backend != "webgpu":
+        parser.error("--profile requires the webgpu backend")
     if args.adapter is not None:
         adapters = wgpu.gpu.enumerate_adapters_sync()
         if args.backend != "webgpu" or not 0 <= args.adapter < len(adapters):
             parser.error("Choose a WebGPU index from --list-adapters")
-        device = device_for(adapters[args.adapter])
+        adapter = adapters[args.adapter]
+    if adapter is not None or args.profile:
+        try:
+            device = device_for(adapter, profile=args.profile)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.compare_cpu and args.backend != "webgpu":
         parser.error("--compare-cpu requires the webgpu backend")
     twist = plan.get("scene", {}).get("type") == "twist"
@@ -301,6 +314,8 @@ def main(argv=None):
         backend=args.backend,
         **options,
     )
+    if args.profile:
+        solver.gpu.enable_profiling()
     reference = Solver(mesh, backend="cpu", **options) if args.compare_cpu else None
     max_error = 0.0
     backend = solver.gpu.device.adapter.summary if solver.gpu else "NumPy CPU"
@@ -329,6 +344,15 @@ def main(argv=None):
     )
     if solver.gpu:
         print(f"WebGPU solver buffers: {buffer_bytes / 2**20:.2f} MiB")
+    if args.profile:
+        ticks = solver.gpu.profile_ticks
+        total = sum(ticks.values())
+        print("GPU time by kernel (separate passes; benchmark without --profile):")
+        if not total:
+            print("  No measurable timestamp intervals")
+        else:
+            for name in sorted(ticks, key=ticks.get, reverse=True):
+                print(f"  {ticks[name] / total:6.2%}  {name}")
     extra = {}
     if coupling:
         poses = [x[len(mesh.rest) :] for x in frames]

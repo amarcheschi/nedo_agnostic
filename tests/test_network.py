@@ -1,6 +1,7 @@
 import unittest
 
 import numpy as np
+import wgpu
 
 from nedo_agnostic.gpu import Compute, device_for
 from nedo_agnostic.network import Reference, adjacency, load_weights
@@ -25,6 +26,31 @@ class TestNetwork(unittest.TestCase):
             gpu.state[:] = gpu.read()
             np.testing.assert_allclose(gpu.state[:, 0, :3], x, atol=3e-8, rtol=1e-4)
             np.testing.assert_array_equal(gpu.state[pinned, 0, :3], 0)
+
+    def test_profile_preserves_partial_tile_updates(self):
+        adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+        if "timestamp-query" not in adapter.features:
+            self.skipTest("Adapter lacks timestamp-query")
+        device = device_for(adapter, profile=True)
+        n = 6
+        graph = adjacency(n, [[0, 1, 2], [2, 3, 4], [3, 4, 5]])
+        pinned = np.arange(n) == 1
+        weights = load_weights()
+        ref = Reference(weights, graph, pinned)
+        x = np.zeros((n, 3), "f")
+        gpu = Compute(device, weights, graph, pinned, x)
+        self.assertEqual(gpu.kernels["propagate"][2], 2)
+        g = np.arange(n * 3, dtype="f").reshape(n, 3)
+        gpu.state[:, 1, :3] = g
+        device.queue.write_buffer(gpu.buffers[0], 0, gpu.state)
+        gpu.enable_profiling()
+        gpu.run(gpu.network * 2)
+        gpu.run(gpu.network)
+        for _ in range(3):
+            x = ref.apply(x, g)
+        np.testing.assert_allclose(gpu.read()[:, 0, :3], x, atol=3e-8, rtol=1e-4)
+        self.assertEqual(set(gpu.profile_ticks), set(gpu.network))
+        self.assertTrue(all(v >= 0 for v in gpu.profile_ticks.values()))
 
     def test_upstream_golden(self):
         # LearnedOptimizer.forward from zhojyu/nedo@7fdfb8c, 2026-12-05.pt,
