@@ -70,11 +70,12 @@ class Compute:
         ]
         self.groups = (n + 63) // 64
         tiles = (n + 3) // 4
+        tiles8 = (n + 7) // 8
         self.kernels = {}
         entries = {
             "rms": (parts, [0, 1]),
             "encode": (tiles, [0, 1, 2, 4]),
-            "propagate": (tiles, [0, 2, 3, 4, 5]),
+            "propagate": (tiles8, [0, 2, 3, 4, 5]),
         }
         if partials:
             entries["control_partials"] = (partials, [5])

@@ -79,13 +79,14 @@ class TestNetwork(unittest.TestCase):
         if "timestamp-query" not in adapter.features:
             self.skipTest("Adapter lacks timestamp-query")
         device = device_for(adapter, profile=True)
-        n = 6
-        graph = adjacency(n, [[0, 1, 2], [2, 3, 4], [3, 4, 5]])
+        n = 10
+        graph = adjacency(n, [[0, 1, 2], [2, 3, 4], [3, 4, 5], [5, 6, 7], [7, 8, 9]])
         pinned = np.arange(n) == 1
         weights = load_weights()
         ref = Reference(weights, graph, pinned)
         x = np.zeros((n, 3), "f")
         gpu = Compute(device, weights, graph, pinned, x)
+        self.assertEqual(gpu.kernels["encode"][2], 3)
         self.assertEqual(gpu.kernels["propagate"][2], 2)
         g = np.arange(n * 3, dtype="f").reshape(n, 3)
         gpu.state[:, 1, :3] = g

@@ -59,31 +59,141 @@ fn gelu(x: vec4f) -> vec4f {
     return 0.5 * x * (vec4f(1) + sign(x) * (vec4f(1) - p * exp(-0.5*x*x)));
 }
 
-// A lane owns one output channel for four independent vertices. Keep the
-// feature dimension contiguous across lanes and broadcast each weight once.
+// A lane owns one output channel for four (encode) or eight (propagate)
+// independent vertices. Keep the feature dimension contiguous across lanes
+// and broadcast each weight once.
 var<workgroup> features: array<vec4f, 96>;
+var<workgroup> features1: array<vec4f, 96>;
 var<workgroup> values: array<vec4f, 96>;
-var<workgroup> expanded: array<vec4f, 384>;
+var<workgroup> values1: array<vec4f, 96>;
 
 fn linear4(c: u32, base: u32, width: u32) -> vec4f {
     var v = vec4f(w[base + 96u*width + c]);
-    for (var k = 0u; k < 96u; k++) { v += features[k] * w[base + k*width + c]; }
+    for (var k = 0u; k < 96u; k += 4u) {
+        let w0 = w[base + (k + 0u)*width + c];
+        let w1 = w[base + (k + 1u)*width + c];
+        let w2 = w[base + (k + 2u)*width + c];
+        let w3 = w[base + (k + 3u)*width + c];
+        v = fma(features[k + 0u], vec4f(w0), v);
+        v = fma(features[k + 1u], vec4f(w1), v);
+        v = fma(features[k + 2u], vec4f(w2), v);
+        v = fma(features[k + 3u], vec4f(w3), v);
+    }
     return v;
 }
 
-fn layer_norm(c: u32, base: u32, value: vec4f) -> vec4f {
-    values[c] = value;
+fn reduce_sum96_v4(c: u32, val: vec4f) -> vec4f {
+    values[c] = val;
     workgroupBarrier();
-    var mean = vec4f(0);
-    for (var k = 0u; k < 96u; k++) { mean += values[k]; }
-    mean /= 96.0;
-    var variance = vec4f(0);
-    for (var k = 0u; k < 96u; k++) {
-        let delta = values[k] - mean;
-        variance += delta*delta;
+    var s = val;
+    if (c < 32u) {
+        s += values[c + 64u];
+        values[c] = s;
     }
     workgroupBarrier();
-    return (value - mean) * inverseSqrt(variance/96.0 + 1e-5) * w[base+c] + vec4f(w[base+96u+c]);
+    if (c < 32u) { s += values[c + 32u]; values[c] = s; } workgroupBarrier();
+    if (c < 16u) { s += values[c + 16u]; values[c] = s; } workgroupBarrier();
+    if (c < 8u)  { s += values[c + 8u];  values[c] = s; } workgroupBarrier();
+    if (c < 4u)  { s += values[c + 4u];  values[c] = s; } workgroupBarrier();
+    if (c < 2u)  { s += values[c + 2u];  values[c] = s; } workgroupBarrier();
+    if (c < 1u)  { s += values[c + 1u];  values[c] = s; } workgroupBarrier();
+    let total = values[0u];
+    workgroupBarrier();
+    return total;
+}
+
+fn layer_norm(c: u32, base: u32, value: vec4f) -> vec4f {
+    let mean = reduce_sum96_v4(c, value) * (1.0 / 96.0);
+    let delta = value - mean;
+    let variance = reduce_sum96_v4(c, delta * delta) * (1.0 / 96.0);
+    return fma(delta * inverseSqrt(variance + 1e-5), vec4f(w[base + c]), vec4f(w[base + 96u + c]));
+}
+
+struct Vec8 { a: vec4f, b: vec4f }
+
+fn reduce_sum96_v8(c: u32, val: Vec8) -> Vec8 {
+    values[c] = val.a;
+    values1[c] = val.b;
+    workgroupBarrier();
+    var sa = val.a;
+    var sb = val.b;
+    if (c < 32u) {
+        sa += values[c + 64u]; values[c] = sa;
+        sb += values1[c + 64u]; values1[c] = sb;
+    }
+    workgroupBarrier();
+    if (c < 32u) { sa += values[c + 32u]; values[c] = sa; sb += values1[c + 32u]; values1[c] = sb; } workgroupBarrier();
+    if (c < 16u) { sa += values[c + 16u]; values[c] = sa; sb += values1[c + 16u]; values1[c] = sb; } workgroupBarrier();
+    if (c < 8u)  { sa += values[c + 8u];  values[c] = sa; sb += values1[c + 8u];  values1[c] = sb; } workgroupBarrier();
+    if (c < 4u)  { sa += values[c + 4u];  values[c] = sa; sb += values1[c + 4u];  values1[c] = sb; } workgroupBarrier();
+    if (c < 2u)  { sa += values[c + 2u];  values[c] = sa; sb += values1[c + 2u];  values1[c] = sb; } workgroupBarrier();
+    if (c < 1u)  { sa += values[c + 1u];  values[c] = sa; sb += values1[c + 1u];  values1[c] = sb; } workgroupBarrier();
+    let total = Vec8(values[0u], values1[0u]);
+    workgroupBarrier();
+    return total;
+}
+
+fn layer_norm8(c: u32, base: u32, val: Vec8) -> Vec8 {
+    let sum = reduce_sum96_v8(c, val);
+    let da = val.a - sum.a * (1.0 / 96.0);
+    let db = val.b - sum.b * (1.0 / 96.0);
+    let vs = reduce_sum96_v8(c, Vec8(da * da, db * db));
+    let lg = vec4f(w[base + c]);
+    let lb = vec4f(w[base + 96u + c]);
+    return Vec8(
+        fma(da * inverseSqrt(vs.a * (1.0 / 96.0) + 1e-5), lg, lb),
+        fma(db * inverseSqrt(vs.b * (1.0 / 96.0) + 1e-5), lg, lb),
+    );
+}
+
+fn linear8_f(c: u32, base: u32, width: u32) -> Vec8 {
+    let b = vec4f(w[base + 96u*width + c]);
+    var a0 = b;
+    var a1 = b;
+    for (var k = 0u; k < 96u; k += 4u) {
+        let w0 = vec4f(w[base + (k + 0u)*width + c]);
+        let w1 = vec4f(w[base + (k + 1u)*width + c]);
+        let w2 = vec4f(w[base + (k + 2u)*width + c]);
+        let w3 = vec4f(w[base + (k + 3u)*width + c]);
+        a0 = fma(features[k + 0u], w0, a0); a1 = fma(features1[k + 0u], w0, a1);
+        a0 = fma(features[k + 1u], w1, a0); a1 = fma(features1[k + 1u], w1, a1);
+        a0 = fma(features[k + 2u], w2, a0); a1 = fma(features1[k + 2u], w2, a1);
+        a0 = fma(features[k + 3u], w3, a0); a1 = fma(features1[k + 3u], w3, a1);
+    }
+    return Vec8(a0, a1);
+}
+
+fn linear8_mlp_up(c: u32, off: u32) -> Vec8 {
+    let b = vec4f(w[blocks_0_mlp_0 + 96u*384u + off + c]);
+    var a0 = b;
+    var a1 = b;
+    for (var k = 0u; k < 96u; k += 4u) {
+        let w0 = vec4f(w[blocks_0_mlp_0 + (k + 0u)*384u + off + c]);
+        let w1 = vec4f(w[blocks_0_mlp_0 + (k + 1u)*384u + off + c]);
+        let w2 = vec4f(w[blocks_0_mlp_0 + (k + 2u)*384u + off + c]);
+        let w3 = vec4f(w[blocks_0_mlp_0 + (k + 3u)*384u + off + c]);
+        a0 = fma(features[k + 0u], w0, a0); a1 = fma(features1[k + 0u], w0, a1);
+        a0 = fma(features[k + 1u], w1, a0); a1 = fma(features1[k + 1u], w1, a1);
+        a0 = fma(features[k + 2u], w2, a0); a1 = fma(features1[k + 2u], w2, a1);
+        a0 = fma(features[k + 3u], w3, a0); a1 = fma(features1[k + 3u], w3, a1);
+    }
+    return Vec8(gelu(a0), gelu(a1));
+}
+
+fn linear8_mlp_down(c: u32, off: u32, acc: Vec8) -> Vec8 {
+    var a0 = acc.a;
+    var a1 = acc.b;
+    for (var k = 0u; k < 96u; k += 4u) {
+        let w0 = vec4f(w[blocks_0_mlp_2 + (off + k + 0u)*96u + c]);
+        let w1 = vec4f(w[blocks_0_mlp_2 + (off + k + 1u)*96u + c]);
+        let w2 = vec4f(w[blocks_0_mlp_2 + (off + k + 2u)*96u + c]);
+        let w3 = vec4f(w[blocks_0_mlp_2 + (off + k + 3u)*96u + c]);
+        a0 = fma(values[k + 0u], w0, a0); a1 = fma(values1[k + 0u], w0, a1);
+        a0 = fma(values[k + 1u], w1, a0); a1 = fma(values1[k + 1u], w1, a1);
+        a0 = fma(values[k + 2u], w2, a0); a1 = fma(values1[k + 2u], w2, a1);
+        a0 = fma(values[k + 3u], w3, a0); a1 = fma(values1[k + 3u], w3, a1);
+    }
+    return Vec8(a0, a1);
 }
 
 fn input_channel(i:u32, c:u32) -> f32 {
@@ -120,30 +230,71 @@ fn gather(i:u32, c:u32) -> f32 {
 
 @compute @workgroup_size(96)
 fn propagate(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) c: u32) {
-    let i = group.x*4u;
-    let i1 = min(i+1u,N-1u); let i2 = min(i+2u,N-1u); let i3 = min(i+3u,N-1u);
-    features[c] = vec4f(gather(i,c),gather(i1,c),gather(i2,c),gather(i3,c));
+    let i = group.x * 8u;
+    let i0 = min(i + 0u, N - 1u); let i1 = min(i + 1u, N - 1u);
+    let i2 = min(i + 2u, N - 1u); let i3 = min(i + 3u, N - 1u);
+    let i4 = min(i + 4u, N - 1u); let i5 = min(i + 5u, N - 1u);
+    let i6 = min(i + 6u, N - 1u); let i7 = min(i + 7u, N - 1u);
+    features[c]  = vec4f(gather(i0, c), gather(i1, c), gather(i2, c), gather(i3, c));
+    features1[c] = vec4f(gather(i4, c), gather(i5, c), gather(i6, c), gather(i7, c));
     workgroupBarrier();
-    let skip = vec4f(encoded[i*96u+c].x,encoded[i1*96u+c].x,
-                     encoded[i2*96u+c].x,encoded[i3*96u+c].x);
-    let residual = skip + linear4(c, blocks_0_projection, 96u);
-    features[c] = layer_norm(c, blocks_0_norm2, residual);
+    let skip = Vec8(
+        vec4f(encoded[i0*96u + c].x, encoded[i1*96u + c].x, encoded[i2*96u + c].x, encoded[i3*96u + c].x),
+        vec4f(encoded[i4*96u + c].x, encoded[i5*96u + c].x, encoded[i6*96u + c].x, encoded[i7*96u + c].x),
+    );
+    let proj = linear8_f(c, blocks_0_projection, 96u);
+    let residual = Vec8(skip.a + proj.a, skip.b + proj.b);
+    let ln1 = layer_norm8(c, blocks_0_norm2, residual);
+    features[c] = ln1.a;
+    features1[c] = ln1.b;
     workgroupBarrier();
-    for (var j = c; j < 384u; j += 96u) { expanded[j] = gelu(linear4(j, blocks_0_mlp_0, 384u)); }
+    let mb = vec4f(w[blocks_0_mlp_2 + 384u*96u + c]);
+    var y = Vec8(mb, mb);
+    for (var ch = 0u; ch < 4u; ch++) {
+        let off = ch * 96u;
+        let act = linear8_mlp_up(c, off);
+        values[c] = act.a;
+        values1[c] = act.b;
+        workgroupBarrier();
+        y = linear8_mlp_down(c, off, y);
+        workgroupBarrier();
+    }
+    let h = layer_norm8(c, output_norm, Vec8(residual.a + y.a, residual.b + y.b));
+    for (var j = 0u; j < 4u; j++) {
+        if (i + j < N) { hidden[(i + j)*96u + c] = h.a[j]; }
+        if (i + 4u + j < N) { hidden[(i + 4u + j)*96u + c] = h.b[j]; }
+    }
+    features[c] = h.a;
+    features1[c] = h.b;
     workgroupBarrier();
-    var y = vec4f(w[blocks_0_mlp_2 + 384u*96u + c]);
-    for (var k = 0u; k < 384u; k++) { y += expanded[k] * w[blocks_0_mlp_2 + k*96u+c]; }
-    let h = layer_norm(c, output_norm, residual + y);
-    for (var j = 0u; j < min(4u,N-i); j++) { hidden[(i+j)*96u+c] = h[j]; }
-    features[c] = h;
+    let d = linear8_f(c, direction_head_0, 96u);
+    values[c]  = d.a / (vec4f(1.0) + exp(-d.a));
+    values1[c] = d.b / (vec4f(1.0) + exp(-d.b));
     workgroupBarrier();
-    let d = linear4(c, direction_head_0, 96u);
+    if (c < 3u) {
+        let b2 = vec4f(w[direction_head_2 + 96u*3u + c]);
+        var d0 = b2;
+        var d1 = b2;
+        for (var k = 0u; k < 96u; k += 4u) {
+            let w0 = vec4f(w[direction_head_2 + (k + 0u)*3u + c]);
+            let w1 = vec4f(w[direction_head_2 + (k + 1u)*3u + c]);
+            let w2 = vec4f(w[direction_head_2 + (k + 2u)*3u + c]);
+            let w3 = vec4f(w[direction_head_2 + (k + 3u)*3u + c]);
+            d0 = fma(values[k + 0u], w0, d0); d1 = fma(values1[k + 0u], w0, d1);
+            d0 = fma(values[k + 1u], w1, d0); d1 = fma(values1[k + 1u], w1, d1);
+            d0 = fma(values[k + 2u], w2, d0); d1 = fma(values1[k + 2u], w2, d1);
+            d0 = fma(values[k + 3u], w3, d0); d1 = fma(values1[k + 3u], w3, d1);
+        }
+        features[c] = tanh(d0);
+        features1[c] = tanh(d1);
+    }
     workgroupBarrier();
-    features[c] = d / (vec4f(1) + exp(-d));
-    workgroupBarrier();
-    if (c < 3u) { values[c] = tanh(linear4(c, direction_head_2, 3u)); }
-    workgroupBarrier();
-    if (c < min(4u,N-i)) { nodes[i+c].direction = vec3f(values[0][c],values[1][c],values[2][c]); }
+    if (c < 4u && i + c < N) {
+        nodes[i + c].direction = vec3f(features[0u][c], features[1u][c], features[2u][c]);
+    }
+    if (c < 4u && i + 4u + c < N) {
+        nodes[i + 4u + c].direction = vec3f(features1[0u][c], features1[1u][c], features1[2u][c]);
+    }
 }
 
 fn linear(c: u32, base: u32, width: u32) -> f32 {
