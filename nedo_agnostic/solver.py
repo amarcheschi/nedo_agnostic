@@ -167,6 +167,7 @@ const FLOOR_Y: f32 = {float(floor or 0)};
             elif body is not None:
                 self.pose_buffer = body.install(gpu, self.dt, attachments, settings)
                 prepare.append("body_query")
+                prepare.append("body_project")
                 contacts.append("body_gradient")
                 if attachments is not None:
                     prepare.append("attachment_targets")

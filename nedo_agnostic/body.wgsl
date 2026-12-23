@@ -12,6 +12,7 @@ fn body_query(@builtin(global_invocation_id) id:vec3u) {
     if (id.x >= N) { return; }
     let p = nodes[id.x].start;
     var best = 1e38;
+    var best_gap = -1e38;
     var plane: Plane;
     var i = 0u;
     while (i < arrayLength(&tree)) {
@@ -23,22 +24,41 @@ fn body_query(@builtin(global_invocation_id) id:vec3u) {
             let ids = triangles[j];
             let u = poses[ids.x]; let v = poses[ids.y]; let w = poses[ids.z];
             let n = cross(v.before-u.before,w.before-u.before);
-            if (dot(n,n) < 1e-20) { continue; }
+            let area = dot(n,n);
+            if (area < 1e-20) { continue; }
+            let face = n * inverseSqrt(area);
             let bary = -triangle_weights(p,u.before,v.before,w.before).yzw;
             let old = bary.x*u.before + bary.y*v.before + bary.z*w.before;
             let offset = p-old;
             let d2 = dot(offset,offset);
-            if (d2 >= best) { continue; }
-            best = d2;
-            var normal = normalize(n);
-            if (d2 > 1e-14) {
-                normal = normalize(offset) * select(-1.0,1.0,dot(offset,n)>=0.0);
-            }
+            let gap = dot(offset,face);
+            // Distances to faces sharing a closest edge can tie in FP32. Prefer
+            // the face the point is in front of, not one whose plane it is behind.
+            let tol = 1e-6 * max(min(best,1e30),1.0);
+            if (d2 > best + tol || (abs(d2-best) <= tol && gap <= best_gap)) { continue; }
+            best = min(best,d2);
+            best_gap = gap;
+            var normal = face;
+            if (d2 > 1e-14 && gap >= 0.0) { normal = normalize(offset); }
             let point = bary.x*u.after + bary.y*v.after + bary.z*w.after;
             plane = Plane(point,normal,point-old);
         }
     }
     planes[id.x] = plane;
+}
+
+@compute @workgroup_size(64)
+fn body_project(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= N) { return; }
+    let node = nodes[id.x];
+    if (node.pinned != 0.0) { return; }
+    let plane = planes[id.x];
+    let len = dot(plane.normal,plane.normal);
+    if (len == 0.0) { return; }
+    let gap = dot(node.x-plane.point,plane.normal);
+    if (gap < 0.0) {
+        nodes[id.x].x = node.x - gap/len*plane.normal;
+    }
 }
 
 @compute @workgroup_size(64)

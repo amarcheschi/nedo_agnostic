@@ -153,6 +153,7 @@ class Body:
             source,
             {
                 "body_query": (gpu.groups, [0, *bindings]),
+                "body_project": (gpu.groups, [0, offset + 3]),
                 "body_gradient": (gpu.groups, [0, offset + 3]),
             },
         )
