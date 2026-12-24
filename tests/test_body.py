@@ -144,6 +144,26 @@ class TestBody(unittest.TestCase):
         depth = 1.0 - np.abs(points).max(1)
         self.assertLess(float(depth.max()), 0.02)
 
+    def test_dat_timestamped_body_with_fewer_vertices_than_cloth(self):
+        # A timestamped body with fewer vertices than the garment must keep
+        # refitting its own face hierarchy, not the garment's.
+        base = cube()
+        body = Body(
+            np.stack([base.positions[0], base.positions[0]]),
+            base.faces,
+            [0, 1 / 300],
+        )
+        solver = Solver(
+            sheet(4, 1.2, size=2.0),
+            body=body,
+            dt=1 / 300,
+            iterations=4,
+            dat=True,
+            self_collision=True,
+        )
+        solver.step(2)
+        self.assertTrue(np.isfinite(solver.positions()).all())
+
     def test_invalid_body(self):
         with self.assertRaises(ValueError):
             Body(np.eye(3), [[0, 1, 3]])

@@ -230,14 +230,14 @@ class Body:
             16.0 * float(settings.body_radius),
         )
         if mesh is not None:
-            faces = np.asarray(mesh.elements)
+            cloth_faces = np.asarray(mesh.elements)
             rest = np.asarray(mesh.rest)
-            if faces.ndim == 2 and faces.shape[1] == 3 and len(faces):
+            if cloth_faces.ndim == 2 and cloth_faces.shape[1] == 3 and len(cloth_faces):
                 margin = max(
                     margin,
                     max(
                         float(
-                            np.linalg.norm(rest[faces[:, b]] - rest[faces[:, a]], axis=1).max()
+                            np.linalg.norm(rest[cloth_faces[:, b]] - rest[cloth_faces[:, a]], axis=1).max()
                         )
                         for a, b in ((0, 1), (1, 2), (2, 0))
                     ),
