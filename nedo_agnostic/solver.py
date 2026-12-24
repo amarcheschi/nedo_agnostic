@@ -165,10 +165,25 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                     project,
                 )
             elif body is not None:
-                self.pose_buffer = body.install(gpu, self.dt, attachments, settings)
+                self.pose_buffer = body.install(
+                    gpu, self.dt, attachments, settings, mesh=self.mesh if dat else None
+                )
                 prepare.append("body_query")
                 prepare.append("body_project")
                 contacts.append("body_gradient")
+                if body._surface_samples:
+                    contacts += ["body_samples", "body_sample_apply"]
+                # Under DAT each iteration can move the cloth up to MAX_STEP, so
+                # re-query from the moved position and project every iteration to
+                # follow curved surfaces instead of a stale start plane.
+                if dat:
+                    network = [*network, "body_query", "body_project"]
+                    if body._surface_samples:
+                        network = [
+                            *network,
+                            "body_sample_corr",
+                            "body_sample_project",
+                        ]
                 if attachments is not None:
                     prepare.append("attachment_targets")
                     contacts.append("attachment_gradient")
@@ -184,7 +199,17 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 )
                 prepare.insert(0, "prescribe")
             iterate = ["elasticity", "gradient"] + contacts + network
-            self.commands = prepare + iterate * iterations + ["finish"]
+            # Sample projection is a Jacobi pass over overlapping triangles, so
+            # settle it after the last free move without further dynamics.
+            cleanup = []
+            if self.body is not None and getattr(self.body, "_surface_samples", 0) and dat:
+                cleanup = [
+                    "body_sample_corr",
+                    "body_sample_project",
+                    "body_query",
+                    "body_project",
+                ] * 4
+            self.commands = prepare + iterate * iterations + cleanup + ["finish"]
         else:
             raise ValueError("Expected webgpu or cpu")
 

@@ -113,6 +113,37 @@ class TestBody(unittest.TestCase):
         self.assertGreater(float(x[:, 1].min()), 0.65)
         self.assertLess(float(np.abs(x).max()), 3.01)
 
+    def test_dat_coarse_sheet_does_not_bridge_cube_edges(self):
+        # A coarse triangle spanning a convex cube edge can stay outside at its
+        # vertices while its middle cuts through the body. Vertex-only contact
+        # lets that visible surface penetration dominate once DAT starts moving.
+        mesh = sheet(9, 2.5, size=3.0)
+        solver = Solver(
+            mesh,
+            body=cube(),
+            dt=1 / 300,
+            iterations=15,
+            dat=True,
+            self_collision=True,
+        )
+        for _ in range(300):
+            solver.step(1)
+        x = solver.positions()
+        self.assertFalse((np.abs(x) < 1.0 - 1e-4).all(1).any())
+        faces = mesh.elements
+        n = 8
+        points = np.concatenate(
+            [
+                (a / n) * x[faces[:, 0]]
+                + (b / n) * x[faces[:, 1]]
+                + ((n - a - b) / n) * x[faces[:, 2]]
+                for a in range(n + 1)
+                for b in range(n + 1 - a)
+            ]
+        )
+        depth = 1.0 - np.abs(points).max(1)
+        self.assertLess(float(depth.max()), 0.02)
+
     def test_invalid_body(self):
         with self.assertRaises(ValueError):
             Body(np.eye(3), [[0, 1, 3]])

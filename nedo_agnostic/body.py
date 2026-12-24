@@ -42,6 +42,89 @@ class _ClipBounds:
         self.interval = index
 
 
+def surface_samples(mesh, settings=DEFAULT_SETTINGS, max_segments=24, max_total=400000):
+    """Barycentric samples on cloth edges and triangle interiors.
+
+    Vertex-only contact lets a triangle bridge across a convex body edge or
+    corner; sampling the surface and projecting samples back onto the mesh
+    keeps the visible cloth surface outside the body as well. Samples are also
+    spaced densely enough that chords between them stay above a rounded body.
+    """
+    if getattr(mesh, "solid", False):
+        return np.empty((0, 8), "f")
+    faces = np.asarray(mesh.elements)
+    rest = np.asarray(mesh.rest)
+    if faces.ndim != 2 or faces.shape[1] != 3 or not len(faces):
+        return np.empty((0, 8), "f")
+    e0 = np.linalg.norm(rest[faces[:, 1]] - rest[faces[:, 0]], axis=1)
+    e1 = np.linalg.norm(rest[faces[:, 2]] - rest[faces[:, 1]], axis=1)
+    e2 = np.linalg.norm(rest[faces[:, 0]] - rest[faces[:, 2]], axis=1)
+    longest = float(max(e0.max(), e1.max(), e2.max()))
+    target = max(0.5 * float(settings.query_radius), 1e-4)
+    segments = int(np.clip(np.ceil(longest / target), 1, max_segments))
+    edges = np.unique(np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
+    while segments > 1:
+        count = len(faces) * (segments - 1) * (segments - 2) // 2 + len(edges) * (segments - 1)
+        if count <= max_total:
+            break
+        segments -= 1
+    if segments < 2:
+        return np.empty((0, 8), "f")
+    chunks = []
+    if len(edges):
+        t = np.arange(1, segments, dtype="f") / segments
+        ids = np.zeros((len(edges), segments - 1, 4), "u4")
+        w = np.zeros((len(edges), segments - 1, 4), "f")
+        ids[:, :, 0] = edges[:, 0, None]
+        ids[:, :, 1] = edges[:, 1, None]
+        ids[:, :, 2] = edges[:, 0, None]
+        w[:, :, 0] = 1.0 - t
+        w[:, :, 1] = t
+        chunks.append(np.concatenate([ids.view("f").reshape(-1, 4), w.reshape(-1, 4)], axis=1))
+    rows = []
+    for i in range(1, segments - 1):
+        for j in range(1, segments - i):
+            k = segments - i - j
+            rows.append((i / segments, j / segments, k / segments))
+    if rows:
+        w = np.asarray(rows, "f")
+        ids = np.repeat(faces[:, None, :], len(rows), axis=1).astype("u4")
+        padded = np.zeros((len(faces), len(rows), 4), "u4")
+        padded[:, :, :3] = ids
+        ww = np.zeros((len(faces), len(rows), 4), "f")
+        ww[:, :, :3] = w[None]
+        chunks.append(np.concatenate([padded.view("f").reshape(-1, 4), ww.reshape(-1, 4)], axis=1))
+    if not chunks:
+        return np.empty((0, 8), "f")
+    return np.ascontiguousarray(np.concatenate(chunks, axis=0))
+
+
+def _sample_adjacency(samples, count):
+    """Vertex-to-sample CSR rows, entries and per-vertex force normalization."""
+    rows = np.zeros(count + 1, "u4")
+    norm = np.ones(count, "f")
+    if not len(samples):
+        return rows, np.zeros(1, "u4"), norm
+    # Columns 0..2 hold vertex indices as bitcast f32 blocks.
+    raw = samples.reshape(len(samples), 8).view("u4")
+    ids = raw[:, :3].astype(np.int64)
+    weights = samples[:, 4:7]
+    entries = []
+    total = np.zeros(count, "f")
+    for k in range(3):
+        mask = weights[:, k] > 0
+        verts = ids[mask, k]
+        samples_ids = np.flatnonzero(mask)
+        rows[1:] += np.bincount(verts, minlength=count).astype("u4")
+        np.add.at(total, verts, weights[mask, k])
+        entries.append(np.stack([samples_ids * 3 + k, verts], axis=1))
+    np.cumsum(rows, out=rows)
+    all_entries = np.concatenate(entries, axis=0)
+    order = np.argsort(all_entries[:, 1], kind="stable")
+    norm = (1.0 / np.maximum(total, 1e-6)).astype("f")
+    return rows, all_entries[order, 0].astype("u4"), norm
+
+
 class Body:
     def __init__(self, positions, faces, timestamps=None):
         p = np.asarray(positions, dtype="f")
@@ -61,6 +144,7 @@ class Body:
             raise ValueError("Expected body triangle indices into body positions")
         self.positions = p
         self.faces = faces.astype("u4")
+        self._surface_samples = 0
 
         self.times = None
         if timestamps is not None:
@@ -127,7 +211,7 @@ class Body:
             packed[i, 8:11].view("u4")[:] = skip, start, count
         return packed, np.pad(self.faces[ordered], ((0, 0), (0, 1)))
 
-    def install(self, gpu, dt, attachments=None, settings=DEFAULT_SETTINGS):
+    def install(self, gpu, dt, attachments=None, settings=DEFAULT_SETTINGS, mesh=None):
         bounds, faces = self.hierarchy()
         offset = len(gpu.buffers)
         pose = gpu.upload(np.zeros((self.positions.shape[1], 2, 4), "f"))
@@ -139,14 +223,59 @@ class Body:
                 gpu.scratch(len(gpu.state) * 48),
             ]
         )
+        samples = surface_samples(mesh, settings) if mesh is not None else np.empty((0, 8), "f")
+        self._surface_samples = len(samples)
+        margin = max(
+            4.0 * float(settings.query_radius),
+            16.0 * float(settings.body_radius),
+        )
+        if mesh is not None:
+            faces = np.asarray(mesh.elements)
+            rest = np.asarray(mesh.rest)
+            if faces.ndim == 2 and faces.shape[1] == 3 and len(faces):
+                margin = max(
+                    margin,
+                    max(
+                        float(
+                            np.linalg.norm(rest[faces[:, b]] - rest[faces[:, a]], axis=1).max()
+                        )
+                        for a, b in ((0, 1), (1, 2), (2, 0))
+                    ),
+                )
+        extra = len(gpu.buffers)
+        rows, cols, norm = _sample_adjacency(samples, len(gpu.state))
+        if len(samples):
+            sample_data = gpu.upload(samples)
+            force = gpu.scratch(len(samples) * 16)
+        else:
+            sample_data = gpu.upload(np.zeros((1, 8), "f"))
+            force = gpu.scratch(16)
+        gpu.buffers.extend(
+            [sample_data, force, gpu.upload(rows), gpu.upload(cols), gpu.upload(norm)]
+        )
         bindings = range(offset, offset + 4)
-        constants = f"const DT: f32 = {dt};\n"
+        # Bulk samples represent the cloth surface over a triangle, not just its
+        # vertices. Even a projected sample grid lets straight chords dip into
+        # convex body bevels, so give them a small extra skin unless explicit
+        # attachments are holding the cloth at a chosen offset from the body.
+        skin = 0.004 if attachments is None else 0.0
+        sample_radius = float(settings.body_radius) + skin
+        constants = (
+            f"const DT: f32 = {dt};\n"
+            f"const SAMPLE_MARGIN: f32 = {margin};\n"
+            f"const SAMPLE_RADIUS: f32 = {sample_radius};\n"
+        )
         code = (
             shader("body")
             .replace("BIND_TREE", str(offset))
             .replace("BIND_FACES", str(offset + 1))
             .replace("BIND_POSE", str(offset + 2))
             .replace("BIND_PLANES", str(offset + 3))
+            .replace("BIND_SAMPLES", str(extra))
+            .replace("BIND_SFORCE", str(extra + 1))
+            .replace("BIND_ROWS", str(extra + 2))
+            .replace("BIND_COLS", str(extra + 3))
+            .replace("BIND_SNORM", str(extra + 4))
         )
         source = gpu.source + settings.constants + constants + shader("geometry") + code
         gpu.add(
@@ -155,6 +284,22 @@ class Body:
                 "body_query": (gpu.groups, [0, *bindings]),
                 "body_project": (gpu.groups, [0, offset + 3]),
                 "body_gradient": (gpu.groups, [0, offset + 3]),
+                "body_samples": (
+                    (max(len(samples), 1) + 63) // 64,
+                    [0, *bindings, extra, extra + 1],
+                ),
+                "body_sample_apply": (
+                    gpu.groups,
+                    [0, extra, extra + 1, extra + 2, extra + 3, extra + 4],
+                ),
+                "body_sample_corr": (
+                    (max(len(samples), 1) + 63) // 64,
+                    [0, *bindings, extra, extra + 1],
+                ),
+                "body_sample_project": (
+                    gpu.groups,
+                    [0, extra, extra + 1, extra + 2, extra + 3],
+                ),
             },
         )
         if attachments is not None:
