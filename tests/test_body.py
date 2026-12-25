@@ -164,6 +164,37 @@ class TestBody(unittest.TestCase):
         solver.step(2)
         self.assertTrue(np.isfinite(solver.positions()).all())
 
+    def test_discrete_coarse_sheet_does_not_bridge_cube_edges(self):
+        # Both with and without discrete self-contact, a coarse sheet falling
+        # onto a cube must not cut through its edges and corners.
+        for self_collision in (False, True):
+            mesh = sheet(9, 2.5, size=3.0)
+            solver = Solver(
+                mesh,
+                body=cube(),
+                dt=1 / 150,
+                iterations=5,
+                self_collision=self_collision,
+            )
+            faces = mesh.elements
+            n = 8
+            worst = 0.0
+            for step in range(250):
+                solver.step(1)
+                if step % 10 == 0:
+                    x = solver.positions()
+                    points = np.concatenate(
+                        [
+                            (a / n) * x[faces[:, 0]]
+                            + (b / n) * x[faces[:, 1]]
+                            + ((n - a - b) / n) * x[faces[:, 2]]
+                            for a in range(n + 1)
+                            for b in range(n + 1 - a)
+                        ]
+                    )
+                    worst = max(worst, float((1.0 - np.abs(points).max(1)).max()))
+            self.assertLess(worst, 0.002)
+
     def test_invalid_body(self):
         with self.assertRaises(ValueError):
             Body(np.eye(3), [[0, 1, 3]])

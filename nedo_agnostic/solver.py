@@ -166,24 +166,21 @@ const FLOOR_Y: f32 = {float(floor or 0)};
                 )
             elif body is not None:
                 self.pose_buffer = body.install(
-                    gpu, self.dt, attachments, settings, mesh=self.mesh if dat else None
+                    gpu, self.dt, attachments, settings, mesh=self.mesh, dat=dat
                 )
                 prepare.append("body_query")
                 prepare.append("body_project")
                 contacts.append("body_gradient")
-                if body._surface_samples:
-                    contacts += ["body_samples", "body_sample_apply"]
                 # Under DAT each iteration can move the cloth up to MAX_STEP, so
                 # re-query from the moved position and project every iteration to
-                # follow curved surfaces instead of a stale start plane.
-                if dat:
+                # follow curved surfaces instead of a stale start plane. Hard
+                # sample projection also keeps coarse triangles off body edges
+                # when DAT is disabled.
+                if dat or body._surface_samples:
                     network = [*network, "body_query", "body_project"]
-                    if body._surface_samples:
-                        network = [
-                            *network,
-                            "body_sample_corr",
-                            "body_sample_project",
-                        ]
+                if body._surface_samples:
+                    contacts += ["body_samples", "body_sample_apply"]
+                    network = [*network, "body_sample_corr", "body_sample_project"]
                 if attachments is not None:
                     prepare.append("attachment_targets")
                     contacts.append("attachment_gradient")
@@ -201,14 +198,22 @@ const FLOOR_Y: f32 = {float(floor or 0)};
             iterate = ["elasticity", "gradient"] + contacts + network
             # Sample projection is a Jacobi pass over overlapping triangles, so
             # settle it after the last free move without further dynamics.
+            # Non-DAT steps can translate cloth much farther than one DAT step,
+            # so they need more Jacobi passes to clear corner/edge chords.
             cleanup = []
-            if self.body is not None and getattr(self.body, "_surface_samples", 0) and dat:
-                cleanup = [
-                    "body_sample_corr",
-                    "body_sample_project",
-                    "body_query",
-                    "body_project",
-                ] * 4
+            if self.body is not None and getattr(self.body, "_surface_samples", 0):
+                if dat:
+                    cleanup = [
+                        "body_sample_corr",
+                        "body_sample_project",
+                        "body_query",
+                        "body_project",
+                    ] * 4
+                else:
+                    cleanup = (
+                        ["body_sample_corr", "body_sample_project"] * 20
+                        + ["body_query", "body_project"]
+                    )
             self.commands = prepare + iterate * iterations + cleanup + ["finish"]
         else:
             raise ValueError("Expected webgpu or cpu")

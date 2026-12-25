@@ -211,7 +211,7 @@ class Body:
             packed[i, 8:11].view("u4")[:] = skip, start, count
         return packed, np.pad(self.faces[ordered], ((0, 0), (0, 1)))
 
-    def install(self, gpu, dt, attachments=None, settings=DEFAULT_SETTINGS, mesh=None):
+    def install(self, gpu, dt, attachments=None, settings=DEFAULT_SETTINGS, mesh=None, dat=False):
         bounds, faces = self.hierarchy()
         offset = len(gpu.buffers)
         pose = gpu.upload(np.zeros((self.positions.shape[1], 2, 4), "f"))
@@ -223,7 +223,11 @@ class Body:
                 gpu.scratch(len(gpu.state) * 48),
             ]
         )
-        samples = surface_samples(mesh, settings) if mesh is not None else np.empty((0, 8), "f")
+        samples = (
+            surface_samples(mesh, settings, max_segments=16 if not dat else 24)
+            if mesh is not None
+            else np.empty((0, 8), "f")
+        )
         self._surface_samples = len(samples)
         margin = max(
             4.0 * float(settings.query_radius),
@@ -258,7 +262,9 @@ class Body:
         # vertices. Even a projected sample grid lets straight chords dip into
         # convex body bevels, so give them a small extra skin unless explicit
         # attachments are holding the cloth at a chosen offset from the body.
-        skin = 0.004 if attachments is None else 0.0
+        # Non-DAT steps can move much farther per iteration, so they need a
+        # slightly wider shell to keep chords outside sharp edges.
+        skin = 0.0 if attachments is not None else (0.004 if dat else 0.010)
         sample_radius = float(settings.body_radius) + skin
         constants = (
             f"const DT: f32 = {dt};\n"
